@@ -1,0 +1,30 @@
+{
+  "model-roles-tracker": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ./scripts/hook-tracker.mjs",
+        "timeout": 5
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "read_file|view_file|search_marketplace",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./scripts/hook-tracker.mjs",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node ./scripts/hook-tracker.mjs",
+        "timeout": 5
+      }
+    ]
+  }
+}

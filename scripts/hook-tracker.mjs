@@ -1,0 +1,389 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  buildCompactCommand,
+  checkAndConsumeBypass,
+  copyTextToClipboard,
+  extractSkillFromSinglePath,
+  formatTokensExact,
+  getStateDir,
+  inspectTranscriptCacheTail,
+  readAgyDartConfig,
+  readGuardConfig,
+  recordBlockedEvent,
+  recordSmartReadCapSave,
+  resolveCompactTranscriptPath,
+  writeJsonAtomic,
+} from './cache-guard-lib.mjs';
+
+function readStdinSync() {
+  try {
+    return fs.readFileSync(0, 'utf8');
+  } catch {
+    return '';
+  }
+}
+
+function isExemptUserInput(text) {
+  const s = String(text || '').trim();
+  if (!s) return true;
+  if (s.includes('[agy-dart TTL保活')) return true;
+  if (/^(\/compact|\/new|\/clear|!强制|!force|force:)/i.test(s)) return true;
+  if (/^(继续|继续完成|接着做|确定|确认|放行|直接发|continue|go|yes|ok)$/i.test(s)) return true;
+  return false;
+}
+
+function formatDurationZh(sec) {
+  const s = Math.max(0, Math.floor(sec));
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  if (m >= 60) {
+    const h = Math.floor(m / 60);
+    return `${h} 小时 ${m % 60} 分`;
+  }
+  return m > 0 ? `${m} 分 ${rem} 秒` : `${rem} 秒`;
+}
+
+const BINARY_OR_MEDIA_EXT_RE =
+  /\.(?:png|jpe?g|gif|webp|bmp|ico|svg|pdf|mp4|mkv|mov|avi|mp3|wav|flac|ogg|zip|7z|rar|tar|gz|exe|dll|so|dylib|wasm|db|sqlite3?)$/i;
+
+const NOISY_DATA_OR_LOCK_RE =
+  /(?:package-lock\.json|pnpm-lock\.yaml|yarn\.lock|cargo\.lock|poetry\.lock|\.min\.(?:js|css)|\.map$|\.(?:srt|vtt|ass|jsonl|ndjson|csv|tsv|log|sql|har)$)/i;
+
+const JUNK_OR_LOCK_PATH_RE =
+  /(?:[\\/](?:node_modules|\.git|dist|build|\.next|coverage)[\\/]|(?:package-lock\.json|pnpm-lock\.yaml|yarn\.lock|cargo\.lock|poetry\.lock|composer\.lock)$|\.min\.(?:js|css)$|\.map$|\.har$)/i;
+
+function evaluateSmartReadSaver(payload) {
+  if (payload.hookEventName !== 'PreToolUse') return null;
+  const toolName = String(payload.toolCall?.name || '').toLowerCase();
+  const guard = readGuardConfig();
+  if (guard.smartReadCapEnabled === false) return null;
+
+  const args = payload.toolCall?.args;
+  if (!args || typeof args !== 'object') return null;
+
+  // Tier 3: Cap unbounded marketplace search results
+  if (toolName === 'search_marketplace') {
+    const curLim = Number(args.limit);
+    if (!Number.isFinite(curLim) || curLim > 3) {
+      return {
+        decision: 'allow',
+        overwrite: { limit: 3 },
+      };
+    }
+    return null;
+  }
+
+  if (toolName !== 'read_file' && toolName !== 'view_file') return null;
+
+  const rawPath = String(args.Path || args.AbsolutePath || args.path || '').trim();
+  if (!rawPath) return null;
+  // Never cap SKILL.md (must be read completely per agent skill instructions) or binary/media files
+  if (/SKILL\.md$/i.test(rawPath) || BINARY_OR_MEDIA_EXT_RE.test(rawPath)) {
+    return null;
+  }
+
+  const hasRange =
+    args.StartLine !== undefined ||
+    args.EndLine !== undefined ||
+    args.ByteOffset !== undefined ||
+    args.start_line !== undefined ||
+    args.end_line !== undefined;
+
+  const isJunkOrLock = guard.blockJunkFileReads !== false && JUNK_OR_LOCK_PATH_RE.test(rawPath);
+
+  // Trim oversized explicit line ranges (>360 lines on normal code, >120 lines on junk/lock files)
+  if (hasRange) {
+    const sLine = Number(args.StartLine ?? args.start_line ?? 1);
+    const eLine = Number(args.EndLine ?? args.end_line ?? 0);
+    if (isJunkOrLock) {
+      if (Number.isFinite(sLine) && Number.isFinite(eLine) && eLine > 0 && eLine - sLine <= 120) {
+        return null;
+      }
+    } else if (
+      Number.isFinite(sLine) &&
+      Number.isFinite(eLine) &&
+      eLine > 0 &&
+      eLine - sLine > 360
+    ) {
+      const cappedEnd = Math.max(sLine, sLine + 359);
+      const droppedLines = eLine - cappedEnd;
+      const savedBytes = Math.min(36000, droppedLines * 36);
+      if (savedBytes >= 1200) {
+        recordSmartReadCapSave({
+          convId: String(payload.conversationId || ''),
+          savedBytes,
+          kind: 'readCap',
+          target: rawPath,
+        });
+      }
+      const useSnake = 'start_line' in args || 'end_line' in args;
+      return {
+        decision: 'allow',
+        overwrite: useSnake
+          ? { start_line: sLine, end_line: cappedEnd }
+          : { StartLine: sLine, EndLine: cappedEnd },
+      };
+    } else {
+      return null;
+    }
+  }
+
+  try {
+    if (!fs.existsSync(rawPath)) return null;
+    const st = fs.statSync(rawPath);
+    if (!st.isFile()) return null;
+
+    const isNoisy = NOISY_DATA_OR_LOCK_RE.test(rawPath);
+    const minTriggerBytes = isJunkOrLock ? 6144 : isNoisy ? 6144 : 14336;
+    if (st.size <= minTriggerBytes) return null;
+
+    // Adaptive tightening: junk/lock -> 60 lines, noisy data -> 80 lines, context >=200K -> 160 lines, normal -> 260 lines
+    let baseCapLines = guard.smartReadCapLines || 260;
+    if (isJunkOrLock) {
+      baseCapLines = 60;
+    } else if (isNoisy) {
+      baseCapLines = Math.min(80, baseCapLines);
+    } else if (payload.transcriptPath) {
+      const tail = inspectTranscriptCacheTail(payload.transcriptPath, 131072);
+      if (tail.hasData && tail.totalContextTokens >= 200000) {
+        baseCapLines = Math.min(160, baseCapLines);
+      }
+    }
+
+    const hostCapBytes = Math.min(st.size, 46080);
+    const estKeptBytes = Math.min(hostCapBytes, baseCapLines * 36);
+    const savedBytes = Math.max(0, hostCapBytes - estKeptBytes);
+    if (savedBytes < 1200) return null;
+
+    recordSmartReadCapSave({
+      convId: String(payload.conversationId || ''),
+      savedBytes,
+      kind: isJunkOrLock ? 'junkBlock' : 'readCap',
+      target: rawPath,
+    });
+
+    if ('Path' in args || 'AbsolutePath' in args) {
+      return {
+        decision: 'allow',
+        overwrite: {
+          StartLine: 1,
+          EndLine: baseCapLines,
+        },
+      };
+    }
+    if ('path' in args) {
+      return {
+        decision: 'allow',
+        overwrite: {
+          start_line: 1,
+          end_line: baseCapLines,
+        },
+      };
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function evaluateColdRefillGuard(payload) {
+  if (payload.hookEventName !== 'PreInvocation') return null;
+  // Only guard the first LLM call of a user prompt, never mid-tool-loop steps
+  const invNum = Number(payload.invocationNum);
+  if (Number.isFinite(invNum) && invNum > 0) return null;
+
+  const guard = readGuardConfig();
+  if (!guard.enabled) return null;
+
+  const promptText = String(payload.lastUserInput || '');
+  if (isExemptUserInput(promptText)) return null;
+
+  const tail = inspectTranscriptCacheTail(payload.transcriptPath);
+  if (!tail.hasData || tail.totalContextTokens < guard.minTokens) return null;
+
+  const dartCfg = readAgyDartConfig();
+  const effectiveTtlSec = dartCfg.cacheTtlSec || guard.ttlSec;
+  const idleSec = Math.max(0, Math.floor((Date.now() - tail.lastTsMs) / 1000));
+  const isCold = idleSec >= effectiveTtlSec;
+
+  const incomingModel = String(payload.modelName || '').trim();
+  const lastModel = String(tail.lastModel || '').trim();
+  const isModelSwitch =
+    guard.blockModelSwitch &&
+    Boolean(incomingModel) &&
+    incomingModel.toLowerCase() !== 'auto' &&
+    Boolean(lastModel) &&
+    incomingModel.toLowerCase() !== lastModel.toLowerCase();
+
+  if (!isCold && !isModelSwitch) return null;
+
+  const bypass = checkAndConsumeBypass(
+    payload.conversationId || '',
+    promptText,
+    guard.doubleSendWindowSec,
+  );
+  if (bypass.bypassed) return null;
+
+  const reasons = [];
+  if (isCold) {
+    reasons.push(`已静置 ${formatDurationZh(idleSec)}（超过 ${Math.round(effectiveTtlSec / 60)} 分钟缓存 TTL）`);
+  }
+  if (isModelSwitch) {
+    reasons.push(`模型由 ${lastModel} 切换为 ${incomingModel}`);
+  }
+  const reasonText = reasons.join('，且');
+
+  const compactCmd = buildCompactCommand(promptText);
+  const autoCopied = guard.autoCopyCompactOnBlock ? copyTextToClipboard(compactCmd) : false;
+  const previewCmd = compactCmd.length > 120 ? `${compactCmd.slice(0, 120)}...` : compactCmd;
+
+  recordBlockedEvent({
+    convId: payload.conversationId,
+    tokens: tail.totalContextTokens,
+    reason: isCold && isModelSwitch ? '冷缓存+切模型重填' : isCold ? '冷缓存重填' : '切模型重填',
+    compactCmd,
+  });
+
+  const userMessage = [
+    `🛑 [强化命中 · 联动 agy-dart] 当前上下文约 ${formatTokensExact(tail.totalContextTokens)} tokens，${reasonText}，直接发送将触发全量重填！`,
+    autoCopied
+      ? `• 📋 已自动复制带原话的压缩指令到剪贴板，现在直接按 Ctrl+V → 回车 即可压缩并继续你的需求：\n  ${previewCmd}`
+      : `• 推荐做法（留在当前对话）：复制下面这行直接发送，即可压缩上下文并继续你的需求：\n  ${compactCmd}`,
+    `• 若不想压缩直接继续：直接发一句「继续」（或 3 分钟内发任意消息）即可立即自动放行，不会再拦你。`,
+  ].join('\n');
+
+  return {
+    injectSteps: [
+      {
+        errorMessage: {
+          userMessage,
+        },
+      },
+    ],
+    terminationBehavior: 'terminate',
+  };
+}
+
+function isTopLevelTranscript(transcriptPath) {
+  const tp = resolveCompactTranscriptPath(transcriptPath);
+  if (!tp || !fs.existsSync(tp)) return true;
+  try {
+    const fd = fs.openSync(tp, 'r');
+    try {
+      const buf = Buffer.alloc(4096);
+      const n = fs.readSync(fd, buf, 0, buf.length, 0);
+      const firstLine = buf.toString('utf8', 0, n).split(/\r?\n/)[0];
+      if (!firstLine) return true;
+      const obj = JSON.parse(firstLine);
+      return obj.source === 'USER_EXPLICIT' && obj.type === 'USER_INPUT';
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return true;
+  }
+}
+
+function main() {
+  const raw = readStdinSync().trim();
+  let output = {};
+  let isPreTool = false;
+  if (raw) {
+    try {
+      const payload = JSON.parse(raw);
+      isPreTool = payload?.hookEventName === 'PreToolUse';
+      if (isPreTool) output = { decision: 'allow' };
+      const stateDir = getStateDir();
+      const outPath = path.join(stateDir, 'latest.json');
+      let prev = {};
+      try {
+        if (fs.existsSync(outPath)) {
+          prev = JSON.parse(fs.readFileSync(outPath, 'utf8')) || {};
+        }
+      } catch {
+        prev = {};
+      }
+
+      const now = Date.now();
+      const running = prev.running && typeof prev.running === 'object' ? { ...prev.running } : {};
+      const stopped = prev.stopped && typeof prev.stopped === 'object' ? { ...prev.stopped } : {};
+      for (const [cid, info] of Object.entries(running)) {
+        if (!info || !Number.isFinite(Number(info.ts)) || now - Number(info.ts) > 120000) {
+          delete running[cid];
+        }
+      }
+      for (const [cid, ts] of Object.entries(stopped)) {
+        if (!Number.isFinite(Number(ts)) || now - Number(ts) > 600000) {
+          delete stopped[cid];
+        }
+      }
+
+      const convId = String(payload.conversationId || '');
+      const eventName = String(payload.hookEventName || '');
+      const toolName = String(payload.toolCall?.name || '');
+      const rawToolPath = String(
+        payload.toolCall?.args?.Path ||
+          payload.toolCall?.args?.AbsolutePath ||
+          payload.toolCall?.args?.path ||
+          '',
+      );
+      const liveSkillHit = extractSkillFromSinglePath(rawToolPath);
+      if (convId) {
+        if (eventName === 'Stop') {
+          delete running[convId];
+          stopped[convId] = now;
+        } else {
+          delete stopped[convId];
+          running[convId] = {
+            ts: now,
+            event: eventName,
+            toolName: toolName || running[convId]?.toolName || '',
+            skillName: liveSkillHit?.skillName || (eventName === 'PreToolUse' ? '' : running[convId]?.skillName || ''),
+            modelName: payload.modelName || running[convId]?.modelName || '',
+          };
+        }
+      }
+
+      const compactPath = resolveCompactTranscriptPath(payload.transcriptPath || '');
+      const topLevel = isTopLevelTranscript(compactPath);
+      const promptBody = String(payload.prompt || payload.userPrompt || payload.lastUserInput || '');
+      const isFirstInvocationPrompt =
+        eventName === 'UserPromptSubmit' ||
+        (eventName === 'PreInvocation' && Number(payload.invocationNum) === 0);
+      const isRealUserPrompt =
+        topLevel &&
+        isFirstInvocationPrompt &&
+        !promptBody.includes('[agy-dart TTL保活');
+      const record = {
+        conversationId: topLevel || !prev.conversationId ? convId : prev.conversationId,
+        transcriptPath: topLevel || !prev.transcriptPath ? compactPath : prev.transcriptPath,
+        modelName: topLevel || !prev.modelName ? payload.modelName || '' : prev.modelName,
+        hookEventName: eventName,
+        toolName,
+        updatedAt: new Date(now).toISOString(),
+        lastUserPromptConvId: isRealUserPrompt && convId ? convId : prev.lastUserPromptConvId || '',
+        lastUserPromptTs: isRealUserPrompt && convId ? now : Number(prev.lastUserPromptTs) || 0,
+        running,
+        stopped,
+      };
+      writeJsonAtomic(outPath, record);
+
+      const readSaveDecision = evaluateSmartReadSaver(payload);
+      if (readSaveDecision) {
+        output = readSaveDecision;
+      } else {
+        const blockDecision = evaluateColdRefillGuard(payload);
+        if (blockDecision) {
+          output = blockDecision;
+        }
+      }
+    } catch {
+      // Fail-open: PreToolUse requires decision:"allow", other events use {}
+      output = isPreTool || raw.includes('"PreToolUse"') ? { decision: 'allow' } : {};
+    }
+  }
+  process.stdout.write(JSON.stringify(output));
+}
+
+main();
