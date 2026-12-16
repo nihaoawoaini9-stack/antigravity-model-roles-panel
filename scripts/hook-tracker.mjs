@@ -106,9 +106,20 @@ function evaluateSmartReadSaver(payload) {
       eLine > 0 &&
       eLine - sLine > 360
     ) {
+      let actualSize = 0;
+      try {
+        if (!fs.existsSync(rawPath)) return null;
+        const stRange = fs.statSync(rawPath);
+        if (!stRange.isFile()) return null;
+        actualSize = stRange.size;
+      } catch {
+        return null;
+      }
+      if (actualSize <= 14336) return null;
       const cappedEnd = Math.max(sLine, sLine + 359);
       const droppedLines = eLine - cappedEnd;
-      const savedBytes = Math.min(36000, droppedLines * 36);
+      const maxDropByFile = Math.max(0, Math.min(actualSize, 46080) - 360 * 36);
+      const savedBytes = Math.min(maxDropByFile, droppedLines * 36);
       if (savedBytes >= 1200) {
         recordSmartReadCapSave({
           convId: String(payload.conversationId || ''),
@@ -367,7 +378,22 @@ function main() {
         running,
         stopped,
       };
-      writeJsonAtomic(outPath, record);
+      const prevUpdatedMs = prev.updatedAt ? Date.parse(prev.updatedAt) : 0;
+      const prevRun = convId ? prev.running?.[convId] : null;
+      const nextSkill = liveSkillHit?.skillName || (eventName === 'PreToolUse' ? '' : prevRun?.skillName || '');
+      const stateChanged =
+        isRealUserPrompt ||
+        eventName === 'Stop' ||
+        !prev.updatedAt ||
+        now - prevUpdatedMs >= 8000 ||
+        record.conversationId !== prev.conversationId ||
+        record.hookEventName !== prev.hookEventName ||
+        record.toolName !== prev.toolName ||
+        record.modelName !== prev.modelName ||
+        nextSkill !== (prevRun?.skillName || '');
+      if (stateChanged) {
+        writeJsonAtomic(outPath, record);
+      }
 
       const readSaveDecision = evaluateSmartReadSaver(payload);
       if (readSaveDecision) {

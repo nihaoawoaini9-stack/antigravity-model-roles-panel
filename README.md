@@ -1,4 +1,4 @@
-# 强化命中 (`model-roles-panel` v2.5.0)
+# 强化命中 (`model-roles-panel` v2.6.0)
 
 Antigravity 100% 真实单对话实时遥测与 Token 节流增强插件（无侵入联动 `agy-dart`）。
 

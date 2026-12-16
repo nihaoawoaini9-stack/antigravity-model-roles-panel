@@ -636,6 +636,7 @@ async function collectLiveConversationSnapshot(options = {}) {
       outputTokens: m.outputTokens || 0,
       totalAllTokens: m.totalAllTokens || 0,
       netNewTokens: m.netNewTokens || 0,
+      wastedTotalTokens: m.wastedTotalTokens || 0,
       turnSteps: m.turnSteps || 0,
       turnTotalAllTokens: m.turnTotalAllTokens || 0,
       turnNetNewTokens: m.turnNetNewTokens || 0,
@@ -656,6 +657,7 @@ async function collectLiveConversationSnapshot(options = {}) {
         outputTokens: 0,
         totalAllTokens: 0,
         netNewTokens: 0,
+        wastedTotalTokens: 0,
         turnSteps: 0,
         turnTotalAllTokens: 0,
         turnNetNewTokens: 0,
@@ -669,6 +671,7 @@ async function collectLiveConversationSnapshot(options = {}) {
     acc.outputTokens += sm.outputTokens || 0;
     acc.totalAllTokens += sm.totalAllTokens || 0;
     acc.netNewTokens += sm.netNewTokens || 0;
+    acc.wastedTotalTokens += sm.wastedTotalTokens || 0;
     acc.turnSteps += sm.turnSteps || 0;
     acc.turnTotalAllTokens += sm.turnTotalAllTokens || 0;
     acc.turnNetNewTokens += sm.turnNetNewTokens || 0;
@@ -678,8 +681,11 @@ async function collectLiveConversationSnapshot(options = {}) {
     .sort((a, b) => b.totalAllTokens - a.totalAllTokens)
     .map((m) => {
       const promptTot = m.cacheReadTokens + m.uncachedInputTokens;
+      const effTot = Math.max(0, m.totalAllTokens - (m.wastedTotalTokens || 0));
       return {
         ...m,
+        effectiveTotalTokens: effTot,
+        effectiveRatePct: m.totalAllTokens > 0 ? Math.round((effTot / m.totalAllTokens) * 1000) / 10 : 0,
         hitRatePct: promptTot > 0 ? Math.round((m.cacheReadTokens / promptTot) * 1000) / 10 : 0,
         sharePct: Math.round((m.totalAllTokens / grandTotalForShare) * 1000) / 10,
       };
@@ -747,7 +753,7 @@ async function collectLiveConversationSnapshot(options = {}) {
       time: g.timeLabel || '',
       kind: '大文件全文阻挡',
       target: g.fileName || '',
-      savedTokens: 0,
+      savedTokens: Number(g.savedTokens) || 0,
       savedBytesLabel: g.savedBytesLabel || '',
     })),
   ].slice(0, 6);
@@ -829,6 +835,7 @@ async function collectLiveConversationSnapshot(options = {}) {
           inputLabel: formatTokensExact(s.inputTokens),
           outputLabel: formatTokensExact(s.outputTokens),
         })),
+        recentTurns: tx.recentTurns || [],
         qualityCheck: tx.qualityCheck || null,
         compactionAdvisor,
         realFindings: tx.realFindings,
@@ -892,7 +899,7 @@ async function collectLiveConversationSnapshot(options = {}) {
 
 const server = new McpServer({
   name: 'model-roles-panel',
-  version: '2.5.0',
+  version: '2.6.0',
 });
 
 server.registerResource(

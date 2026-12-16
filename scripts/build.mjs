@@ -521,6 +521,36 @@ const html = `<!doctype html>
       color: var(--color-text-secondary, #a1a1aa);
     }
     .mb-stats b { color: var(--color-text-primary, #f4f4f5); }
+    .mb-stats small { color: var(--color-text-tertiary, #8b949e); }
+
+    /* Recent 6 Turns Comparison */
+    .turn-row {
+      display: grid;
+      grid-template-columns: 44px minmax(88px, 1fr) 64px 76px 76px 46px;
+      min-width: 440px;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 8px;
+      font-size: 10.5px;
+      border-top: 1px solid rgba(255, 255, 255, 0.04);
+    }
+    .turn-row.stream-head {
+      border-top: none;
+      background: rgba(255, 255, 255, 0.03);
+      font-size: 10px;
+      font-weight: 600;
+      color: var(--color-text-secondary, #8b949e);
+    }
+    .turn-row-cur { background: rgba(16, 185, 129, 0.06); }
+    .turn-bar {
+      height: 6px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.06);
+      overflow: hidden;
+      display: flex;
+    }
+    .turn-bar-eff { height: 100%; background: #10b981; }
+    .turn-bar-waste { height: 100%; background: #ef4444; }
 
     /* Blocked Invalid Tokens / Fluff & Defenses */
     .wb-hero-grid {

@@ -1,7 +1,7 @@
 {
   "name": "model-roles-panel",
   "displayName": "强化命中",
-  "version": "2.5.0",
+  "version": "2.6.0",
   "description": "100% 真实单对话实时遥测：纯数字本轮/累计/有效使用 Token、按模型 1:1 账单、阻挡无效 Token 与零废话规则、无损上下文压缩引擎及 Skill 可视化（无侵入联动 agy-dart）。",
   "logo": "assets/logo.svg"
 }

@@ -1694,10 +1694,13 @@ export function readConversationDbTelemetry(conversationId = '') {
         const fp = String(g.file_path || '');
         const base = path.basename(fp) || fp;
         const ts = Number(g.blocked_ts) || 0;
+        const sb = Math.max(0, (Number(g.file_size) || 0) - (Number(g.cutoff_bytes) || 0));
         recentGhosts.push({
           fileName: base,
           fileSizeLabel: formatBytesExact(g.file_size),
-          savedBytesLabel: formatBytesExact(Math.max(0, (Number(g.file_size) || 0) - (Number(g.cutoff_bytes) || 0))),
+          savedBytes: sb,
+          savedTokens: Math.round(sb / 3.6),
+          savedBytesLabel: formatBytesExact(sb),
           timeLabel: formatTimeHMS(ts),
         });
       }
@@ -2361,6 +2364,7 @@ export function analyzeRealConversationTranscript(transcriptPath = '') {
   const modelsMap = new Map();
   const spentModelsMap = new Map();
   const curTurnModelsMap = new Map();
+  const turnHistory = [];
   const allSteps = [];
   const switchEvents = [];
   const coldEvents = [];
@@ -2402,6 +2406,7 @@ export function analyzeRealConversationTranscript(transcriptPath = '') {
         outputTokens: 0,
         totalAllTokens: 0,
         netNewTokens: 0,
+        wastedTotalTokens: 0,
         lastStepIndex: stepIndex,
       };
       spentModelsMap.set(key, rec);
@@ -2424,6 +2429,12 @@ export function analyzeRealConversationTranscript(transcriptPath = '') {
       tRec.totalAllTokens += allTok;
       tRec.netNewTokens += netTok;
     }
+  }
+
+  function addModelWaste(modelKey, wasteTok) {
+    if (!wasteTok || wasteTok <= 0) return;
+    const rec = spentModelsMap.get(modelKey || '__unknown__');
+    if (rec) rec.wastedTotalTokens += wasteTok;
   }
 
   for (const l of lines) {
@@ -2482,6 +2493,23 @@ export function analyzeRealConversationTranscript(transcriptPath = '') {
       if (content.includes('agy-dart TTL')) {
         inKeepalivePing = true;
       } else {
+        if (curTurn.steps > 0 || curTurn.totalAllTokens > 0) {
+          turnHistory.push({
+            turnIndex: curTurn.turnIndex,
+            startTimeLabel: curTurn.startTimeLabel,
+            promptPreview: curTurn.promptPreview,
+            steps: curTurn.steps,
+            totalAllTokens: curTurn.totalAllTokens,
+            netNewTokens: curTurn.netNewTokens,
+            effectiveTotalTokens: curTurn.effectiveTotalTokens,
+            wastedTotalTokens: curTurn.wastedTotalTokens,
+            effectiveRatePct:
+              curTurn.totalAllTokens > 0
+                ? Math.round((curTurn.effectiveTotalTokens / curTurn.totalAllTokens) * 1000) / 10
+                : 0,
+          });
+          if (turnHistory.length > 20) turnHistory.shift();
+        }
         inKeepalivePing = false;
         userTurns += 1;
         turnOpen = true;
@@ -2737,6 +2765,7 @@ export function analyzeRealConversationTranscript(transcriptPath = '') {
       keepaliveSpentNetNew += inp + outTok;
       wastedTotalTokens += stepAll;
       wastedNetNewTokens += inp + outTok;
+      addModelWaste(model || '__unknown__', stepAll);
       if (tot > 0 && cached / tot < 0.5) {
         keepaliveFailedPings += 1;
         inKeepalivePing = false;
@@ -2765,6 +2794,7 @@ export function analyzeRealConversationTranscript(transcriptPath = '') {
         fluffWasteTokens += sw;
         wastedTotalTokens += sw;
         wastedNetNewTokens += sw;
+        addModelWaste(model || '__unknown__', sw);
         curTurn.wastedTotalTokens += sw;
         curTurn.wastedNetNewTokens += sw;
         curTurn.effectiveTotalTokens += stepAll - sw;
@@ -2803,6 +2833,7 @@ export function analyzeRealConversationTranscript(transcriptPath = '') {
       fluffWasteTokens += stepFluffActual;
       wastedTotalTokens += stepWasteNet;
       wastedNetNewTokens += stepWasteNet;
+      addModelWaste(model || '__unknown__', stepWasteNet);
       curTurn.wastedTotalTokens += stepWasteNet;
       curTurn.wastedNetNewTokens += stepWasteNet;
       curTurn.effectiveTotalTokens += stepAll - stepWasteNet;
@@ -3249,6 +3280,30 @@ export function analyzeRealConversationTranscript(transcriptPath = '') {
       hitRatePct: s.ratePct,
       cat: s.cat,
     })),
+    recentTurns: [
+      ...turnHistory,
+      ...(curTurn.steps > 0 || curTurn.totalAllTokens > 0
+        ? [
+            {
+              turnIndex: curTurn.turnIndex,
+              startTimeLabel: curTurn.startTimeLabel,
+              promptPreview: curTurn.promptPreview,
+              steps: curTurn.steps,
+              totalAllTokens: curTurn.totalAllTokens,
+              netNewTokens: curTurn.netNewTokens,
+              effectiveTotalTokens: curTurn.effectiveTotalTokens,
+              wastedTotalTokens: curTurn.wastedTotalTokens,
+              effectiveRatePct:
+                curTurn.totalAllTokens > 0
+                  ? Math.round((curTurn.effectiveTotalTokens / curTurn.totalAllTokens) * 1000) / 10
+                  : 0,
+              isCurrent: true,
+            },
+          ]
+        : []),
+    ]
+      .slice(-6)
+      .reverse(),
     qualityCheck,
     compactionAdvisor,
     realFindings,
@@ -3352,6 +3407,7 @@ function scanSingleSubagentTokens(transcriptPath) {
         outputTokens: 0,
         totalAllTokens: 0,
         netNewTokens: 0,
+        wastedTotalTokens: 0,
       };
       byModelMap.set(modelKey, mRec);
     }
@@ -3361,6 +3417,7 @@ function scanSingleSubagentTokens(transcriptPath) {
     mRec.outputTokens += outTok;
     mRec.totalAllTokens += cr + inp + outTok;
     mRec.netNewTokens += inp + outTok;
+    mRec.wastedTotalTokens += stepWaste;
     perStep.push({ tsMs, model: modelKey, cached: cr, inp, outTok, waste: stepWaste });
   }
 
@@ -3438,6 +3495,7 @@ export function sumConversationSubagentTokens(conversationId = '', turnStartTsMs
           outputTokens: 0,
           totalAllTokens: 0,
           netNewTokens: 0,
+          wastedTotalTokens: 0,
           turnSteps: 0,
           turnTotalAllTokens: 0,
           turnNetNewTokens: 0,
@@ -3450,6 +3508,7 @@ export function sumConversationSubagentTokens(conversationId = '', turnStartTsMs
       acc.outputTokens += bm.outputTokens;
       acc.totalAllTokens += bm.totalAllTokens;
       acc.netNewTokens += bm.netNewTokens;
+      acc.wastedTotalTokens += bm.wastedTotalTokens || 0;
     }
 
     if (turnStartTsMs > 0 && rec.perStep.length > 0) {
@@ -3674,6 +3733,7 @@ export function getWorkspaceIgnoreStatus() {
 
 const STANDARD_ANTIGRAVITY_IGNORE = [
   '# Auto-generated by model-roles-panel Token Slimmer (safe noise & binary exclusions)',
+  '.git/',
   'node_modules/',
   '.venv/',
   'venv/',
@@ -3686,6 +3746,13 @@ const STANDARD_ANTIGRAVITY_IGNORE = [
   '.nuxt/',
   'target/',
   'coverage/',
+  'package-lock.json',
+  'pnpm-lock.yaml',
+  'yarn.lock',
+  '*.min.js',
+  '*.min.css',
+  '*.map',
+  '*.har',
   '*.log',
   '*.tmp',
   '*.bak',

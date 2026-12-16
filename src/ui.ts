@@ -39,6 +39,9 @@ interface ModelExactBreakdownItem {
   outputTokens: number;
   totalAllTokens: number;
   netNewTokens: number;
+  wastedTotalTokens?: number;
+  effectiveTotalTokens?: number;
+  effectiveRatePct?: number;
   turnSteps: number;
   turnTotalAllTokens: number;
   turnNetNewTokens: number;
@@ -291,6 +294,18 @@ interface TranscriptTelemetry {
     modelSwitch: boolean;
   }>;
   recentSteps: StepStreamRow[];
+  recentTurns?: Array<{
+    turnIndex: number;
+    startTimeLabel: string;
+    promptPreview: string;
+    steps: number;
+    totalAllTokens: number;
+    netNewTokens: number;
+    effectiveTotalTokens: number;
+    wastedTotalTokens: number;
+    effectiveRatePct: number;
+    isCurrent?: boolean;
+  }>;
   qualityCheck?: {
     overallStatus: 'ok' | 'warn' | 'alert';
     overallLabel: string;
@@ -475,7 +490,7 @@ interface LiveSnapshot {
   actionMessage?: string;
 }
 
-const app = new App({ name: '强化命中', version: '2.5.0' }, {});
+const app = new App({ name: '强化命中', version: '2.6.0' }, {});
 const rootEl = document.getElementById('root')!;
 
 function getUrlConversationId(): string | null {
@@ -886,7 +901,7 @@ function renderLivePureTokenCounters(data: LiveSnapshot): string {
     <section class="tok-hero-grid">
       <div class="tok-hero-card ${data.isRunning ? 'tok-hero-active' : ''}">
         <div class="card-head">
-          <span class="tok-hero-title">⚡ 本次对话已用 Token（实时纯数字）</span>
+          <span class="tok-hero-title">⚡ 本次对话</span>
           ${turnBadge}
         </div>
         <div class="tok-hero-val c-emerald">
@@ -927,7 +942,7 @@ function renderLivePureTokenCounters(data: LiveSnapshot): string {
 
       <div class="tok-hero-card tok-hero-total">
         <div class="card-head">
-          <span class="tok-hero-title">📊 当前对话总耗费 Token（全量纯数字）</span>
+          <span class="tok-hero-title">📊 当前对话总耗费</span>
           <span class="step-tag">共 ${esc(tot.grandSteps)} 计费步${tot.subagentCount > 0 ? ` · 含 ${esc(tot.subagentCount)} 子代理` : ''}</span>
         </div>
         <div class="tok-hero-val c-blue">
@@ -969,7 +984,7 @@ function renderLivePureTokenCounters(data: LiveSnapshot): string {
     <section class="panel panel-tight eff-strip">
       <div class="sec-head">
         <div class="sec-title-group">
-          <span class="sec-title">✅ 有效使用 Token（实时纯数字 · 扣除损耗精确核算）</span>
+          <span class="sec-title">✅ 有效使用 Token</span>
           <span class="state-chip ${grandEffRate >= 85 ? 'is-warm' : grandEffRate >= 70 ? 'is-warn' : 'is-cold'}">全对话有效率 ${esc(grandEffRate)}% · 本轮 ${esc(turnEffRate)}%</span>
         </div>
       </div>
@@ -1004,10 +1019,10 @@ function renderPerModelTokenBreakdownSection(data: LiveSnapshot): string {
     <section class="panel">
       <div class="sec-head">
         <div class="sec-title-group">
-          <span class="sec-title">🤖 本对话各模型精确 Token 消耗账单（纯数字 · 含子代理与压缩）</span>
-          <span class="state-chip is-warm">共 ${esc(list.length)} 个模型 · 1:1 精确核算</span>
+          <span class="sec-title">🤖 各模型精确 Token 消耗</span>
+          <span class="state-chip is-warm">${esc(list.length)} 模型 · 1:1</span>
         </div>
-        <span class="mono-dim">合计 ${esc(fmtInt(sumAll))} tokens（净新 ${esc(fmtInt(sumNet))}）</span>
+        <span class="mono-dim">合计 ${esc(fmtInt(sumAll))}（净新 ${esc(fmtInt(sumNet))}）</span>
       </div>
       <div class="mb-list">
         ${list
@@ -1021,6 +1036,10 @@ function renderPerModelTokenBreakdownSection(data: LiveSnapshot): string {
                 ? `<span class="lp lp-ok">本轮 ${esc(fmtInt(m.turnTotalAllTokens))}</span>`
                 : '';
             const hitCls = m.hitRatePct >= 95 ? 'c-green' : m.hitRatePct >= 80 ? 'c-blue' : 'c-red';
+            const mEff = m.effectiveTotalTokens ?? m.totalAllTokens;
+            const mWaste = m.wastedTotalTokens || 0;
+            const mEffRate = m.effectiveRatePct ?? (m.totalAllTokens > 0 ? 100 : 0);
+            const mEffCls = mEffRate >= 85 ? 'c-emerald' : mEffRate >= 70 ? 'c-blue' : 'c-red';
             return `
               <div class="mb-card ${m.isCurrent ? 'mb-card-active' : ''}">
                 <div class="mb-top">
@@ -1031,20 +1050,65 @@ function renderPerModelTokenBreakdownSection(data: LiveSnapshot): string {
                   </div>
                   <div class="mb-total mono-num">
                     <span class="c-blue">${esc(fmtInt(m.totalAllTokens))}</span>
-                    <small>tokens (${esc(m.sharePct)}%)</small>
+                    <small>(${esc(m.sharePct)}%)</small>
                   </div>
                 </div>
                 <div class="sk-meter">
                   <div class="sk-meter-fill ${m.isCurrent ? 'sk-plugin' : 'sk-builtin'}" style="width:${Math.max(3, Math.min(100, m.sharePct))}%"></div>
                 </div>
                 <div class="mb-stats mono-num">
+                  <span>有效 <b class="${mEffCls}">${esc(fmtInt(mEff))}</b> <small>(${esc(mEffRate)}%)</small></span>
+                  ${mWaste > 0 ? `<span>损耗 <b class="c-red">${esc(fmtInt(mWaste))}</b></span>` : ''}
                   <span>净新 <b class="c-blue">${esc(fmtInt(m.netNewTokens))}</b></span>
                   <span>缓存读 <b class="c-emerald">${esc(fmtInt(m.cacheReadTokens))}</b></span>
-                  <span>新增输入 <b>${esc(fmtInt(m.uncachedInputTokens))}</b></span>
+                  <span>新增 <b>${esc(fmtInt(m.uncachedInputTokens))}</b></span>
                   <span>输出 <b>${esc(fmtInt(m.outputTokens))}</b></span>
                   <span>命中 <b class="${hitCls}">${esc(m.hitRatePct)}%</b></span>
                   <span class="mono-dim">${esc(stepText)}</span>
                 </div>
+              </div>`;
+          })
+          .join('')}
+      </div>
+    </section>
+  `;
+}
+
+function renderRecentTurnsComparisonSection(data: LiveSnapshot): string {
+  const turns = data.transcript?.recentTurns || [];
+  if (!data.found || turns.length < 2) return '';
+  const maxTot = Math.max(1, ...turns.map((t) => t.totalAllTokens));
+
+  return `
+    <section class="panel">
+      <div class="sec-head">
+        <div class="sec-title-group">
+          <span class="sec-title">📈 最近 ${esc(turns.length)} 轮消耗对比</span>
+        </div>
+        <span class="spark-legend"><i class="lg-dot lg-95"></i>有效<i class="lg-dot lg-low"></i>损耗</span>
+      </div>
+      <div class="stream-table">
+        <div class="turn-row stream-head">
+          <span>轮次</span>
+          <span>提问摘要</span>
+          <span>分布</span>
+          <span class="num-col">总耗费</span>
+          <span class="num-col">有效</span>
+          <span class="num-col">有效率</span>
+        </div>
+        ${turns
+          .map((t) => {
+            const effW = Math.max(0, Math.round((t.effectiveTotalTokens / maxTot) * 100));
+            const wasteW = Math.max(0, Math.round((t.wastedTotalTokens / maxTot) * 100));
+            const rCls = t.effectiveRatePct >= 85 ? 'c-emerald' : t.effectiveRatePct >= 70 ? 'c-blue' : 'c-red';
+            return `
+              <div class="turn-row ${t.isCurrent ? 'turn-row-cur' : ''}" title="第 ${t.turnIndex} 轮 (${t.startTimeLabel || '--'}) · ${t.steps} 步 · ${esc(t.promptPreview || '')}">
+                <span class="mono-dim">#${esc(t.turnIndex)}${t.isCurrent ? '·今' : ''}</span>
+                <span class="stream-tool">${esc(t.promptPreview || `${t.steps} 步`)}</span>
+                <div class="turn-bar"><span class="turn-bar-eff" style="width:${effW}%"></span><span class="turn-bar-waste" style="width:${wasteW}%"></span></div>
+                <span class="num-col c-blue">${esc(fmtInt(t.totalAllTokens))}</span>
+                <span class="num-col c-emerald">${esc(fmtInt(t.effectiveTotalTokens))}</span>
+                <span class="num-col ${rCls}"><b>${esc(t.effectiveRatePct)}%</b></span>
               </div>`;
           })
           .join('')}
@@ -1080,7 +1144,7 @@ function renderWasteBlockedSection(data: LiveSnapshot): string {
     <section class="panel">
       <div class="sec-head">
         <div class="sec-title-group">
-          <span class="sec-title">🚫 本对话阻挡无效 Token / 废话战绩 &amp; 全套省流防线</span>
+          <span class="sec-title">🚫 已阻挡无效 Token &amp; 防线</span>
           <span class="state-chip ${allOn ? 'is-warm' : 'is-warn'}">防线 ${esc(wb.activeDefensesCount)}/${esc(wb.totalDefensesCount)} 已开</span>
         </div>
         ${
@@ -1186,7 +1250,7 @@ function renderLosslessCompactionSection(data: LiveSnapshot): string {
     <section class="panel ${ca.urgency === 'urgent' || ca.urgency === 'recommended' ? 'cp-panel-hot' : ''}">
       <div class="sec-head">
         <div class="sec-title-group">
-          <span class="sec-title">🗜️ 无损上下文压缩引擎（大幅降 Token · 锚点防失忆）</span>
+          <span class="sec-title">🗜️ 无损上下文压缩</span>
           <span class="state-chip ${urgCls}">${esc(ca.urgencyLabel)}</span>
           ${autoCompactOn ? '<span class="state-chip is-warm">📋 到线自动备好剪贴板 (0 Token)</span>' : '<span class="state-chip is-idle">手动复制</span>'}
         </div>
@@ -1338,7 +1402,7 @@ function renderQualityAndEfficiencySection(data: LiveSnapshot): string {
     <section class="panel">
       <div class="sec-head">
         <div class="sec-title-group">
-          <span class="sec-title">🛡️ 实时质量检测 &amp; 极省 Token 双维体检</span>
+          <span class="sec-title">🛡️ 质量与效率检测</span>
           <span class="state-chip ${statusCls}">${esc(qc.overallLabel)}</span>
         </div>
       </div>
@@ -2047,6 +2111,9 @@ function computeRenderSignature(data: LiveSnapshot): string {
     tx?.qualityCheck?.topToolsByTokens?.[0]?.uncachedTokens || 0,
     data.modelsBreakdown?.length || 0,
     data.modelsBreakdown?.[0]?.totalAllTokens || 0,
+    data.modelsBreakdown?.[0]?.wastedTotalTokens || 0,
+    tx?.recentTurns?.length || 0,
+    tx?.recentTurns?.[0]?.totalAllTokens || 0,
     data.wasteBlocked?.totalBlockedInvalidTokens || 0,
     data.wasteBlocked?.totalBlockedEvents || 0,
     data.wasteBlocked?.activeDefensesCount || 0,
@@ -2218,6 +2285,8 @@ function render(data: LiveSnapshot, forceDom = false, updateTimerAnchor = false)
       ${renderLivePureTokenCounters(data)}
 
       ${renderPerModelTokenBreakdownSection(data)}
+
+      ${renderRecentTurnsComparisonSection(data)}
 
       ${renderWasteBlockedSection(data)}
 
