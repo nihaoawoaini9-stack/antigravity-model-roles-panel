@@ -555,6 +555,9 @@ export function updateAgyDartConfig(patch = {}) {
   for (const k of allowedBool) {
     if (typeof patch[k] === 'boolean') next[k] = patch[k];
   }
+  if (patch.ttlKeepalive === true && !(Number(next.ttlKeepaliveMaxCount) > 0) && patch.ttlKeepaliveMaxCount === undefined) {
+    next.ttlKeepaliveMaxCount = 2;
+  }
   if (Number.isFinite(Number(patch.ttlKeepaliveMaxCount))) {
     const mc = Math.max(0, Math.min(20, Math.floor(Number(patch.ttlKeepaliveMaxCount))));
     next.ttlKeepaliveMaxCount = mc;
@@ -1653,10 +1656,10 @@ export function readConversationDbTelemetry(conversationId = '') {
       db = new DatabaseSync(dbPath, { open: true, readOnly: true, timeout: 30 });
       const queryIds = allSessionIds.slice(0, 200);
       const placeholders = queryIds.map(() => '?').join(',');
-      // 1. Non-file-interception savings (cli_filter / dedup / execution / fast_search) that actually saved > 0 bytes
+      // 1. Command / search / dedup / execution savings (including run_command rows logged under kind='interception'!)
       const evRow = db
         .prepare(
-          `SELECT COUNT(*) AS cnt, COALESCE(SUM(COALESCE(sandbox_bytes, bytes, 0)), 0) AS rawB, COALESCE(SUM(COALESCE(returned_bytes, 0)), 0) AS retB, COALESCE(SUM(MAX(0, COALESCE(sandbox_bytes, bytes, 0) - COALESCE(returned_bytes, 0))), 0) AS savedB FROM events WHERE session_id IN (${placeholders}) AND COALESCE(kind, '') != 'interception' AND COALESCE(sandbox_bytes, bytes, 0) > COALESCE(returned_bytes, 0)`,
+          `SELECT COUNT(*) AS cnt, COALESCE(SUM(COALESCE(sandbox_bytes, bytes, 0)), 0) AS rawB, COALESCE(SUM(COALESCE(returned_bytes, 0)), 0) AS retB, COALESCE(SUM(MAX(0, COALESCE(sandbox_bytes, bytes, 0) - COALESCE(returned_bytes, 0))), 0) AS savedB FROM events WHERE session_id IN (${placeholders}) AND NOT (COALESCE(kind, '') = 'interception' AND COALESCE(tool, '') IN ('read_file', 'view_file')) AND COALESCE(sandbox_bytes, bytes, 0) > COALESCE(returned_bytes, 0)`,
         )
         .get(...queryIds);
       eventCount = Number(evRow?.cnt) || 0;
@@ -1664,10 +1667,10 @@ export function readConversationDbTelemetry(conversationId = '') {
       eventReturnedBytes = Number(evRow?.retB) || 0;
       eventSavedBytes = Number(evRow?.savedB) || 0;
 
-      // 2. Oversized file-read interceptions: use events(kind='interception') as single truth to avoid double-counting ghost_interceptions!
+      // 2. Oversized file-read interceptions: single authoritative truth from events(kind='interception', tool in read_file/view_file)
       const fileIntRow = db
         .prepare(
-          `SELECT COUNT(*) AS cnt, COALESCE(SUM(COALESCE(sandbox_bytes, bytes, 0)), 0) AS totB, COALESCE(SUM(MAX(0, COALESCE(sandbox_bytes, bytes, 0) - COALESCE(returned_bytes, 0))), 0) AS savedB FROM events WHERE session_id IN (${placeholders}) AND kind = 'interception' AND COALESCE(sandbox_bytes, bytes, 0) > COALESCE(returned_bytes, 0)`,
+          `SELECT COUNT(*) AS cnt, COALESCE(SUM(COALESCE(sandbox_bytes, bytes, 0)), 0) AS totB, COALESCE(SUM(MAX(0, COALESCE(sandbox_bytes, bytes, 0) - COALESCE(returned_bytes, 0))), 0) AS savedB FROM events WHERE session_id IN (${placeholders}) AND kind = 'interception' AND COALESCE(tool, '') IN ('read_file', 'view_file') AND COALESCE(sandbox_bytes, bytes, 0) > COALESCE(returned_bytes, 0)`,
         )
         .get(...queryIds);
       if ((Number(fileIntRow?.cnt) || 0) > 0) {
@@ -2390,7 +2393,7 @@ export function analyzeRealConversationTranscript(transcriptPath = '') {
   let lastTurnErrorHint = '';
 
   const FLUFF_PHRASE_RE =
-    /(好的[，,！!。]?我明白了|没问题[，,！!。]?我(?:来|马上)|当然可以[，,！!。]?|非常乐意(?:为您|帮你)|很高兴为您|感谢您的(?:信任|提问|耐心)|接下来我将为您|为您总结如下|以下是详细(?:说明|介绍)|希望这(?:个回答)?对您有所帮助|如果(?:您)?还有(?:任何)?其他问题[，,]?随时告诉我|Sure,\s*I(?:'d| would) be happy to|Certainly!|Of course!|Great question!|I hope this helps)/gi;
+    /(好的[，,！!。]?\s*(?:我明白了|我这就|没问题|我马上|我来帮你|下面我来|非常乐意)?|没问题[，,！!。]?\s*(?:我来|马上|我这就|现在)?|当然可以[，,！!。]?|非常乐意(?:为您|帮你)|很高兴为您|感谢您的(?:信任|提问|耐心)|接下来我将为您|为您总结如下|以下是详细(?:说明|介绍)|希望这?(?:个回答)?对[您你]有所?帮助|如果(?:您|你)?还有(?:任何)?其他问题[，,]?请?随时(?:告诉我|联系|问我)|还有什么我可以帮|Sure,\s*I(?:'d| would) be happy to|Certainly!|Of course!|Great question!|Happy to help|I hope this helps|Let me know if you need anything else)/gi;
 
   function addSpentModel(modelKey, { cached, inp, outTok, stepIndex, includeInTurn }) {
     const key = modelKey || '__unknown__';
@@ -2647,6 +2650,11 @@ export function analyzeRealConversationTranscript(transcriptPath = '') {
     if (t !== 'PLANNER_RESPONSE') continue;
 
     const tools = extractRealToolNamesFromCalls(o.tool_calls);
+    if (o.error && !inKeepalivePing) {
+      toolErrorCount += 1;
+      turnToolErrorCount += 1;
+      prevGenericHadError = true;
+    }
     let thisStepTriggeredDupRead = false;
     if (!inKeepalivePing && Array.isArray(o.tool_calls)) {
       for (const tc of o.tool_calls) {
@@ -2666,6 +2674,17 @@ export function analyzeRealConversationTranscript(transcriptPath = '') {
           if (!pStr || /brain[\\/][^\\/]+[\\/](?:\.system_generated|scratch)[\\/]/i.test(pStr)) return '';
           return pStr;
         };
+        const normPathKey = (rawP) => {
+          let pStr = String(rawP || '').trim();
+          if (pStr.startsWith('"') && pStr.endsWith('"')) {
+            try {
+              pStr = JSON.parse(pStr);
+            } catch {
+              pStr = pStr.slice(1, -1);
+            }
+          }
+          return String(pStr || '').replace(/\\\\/g, '\\').replace(/^["']+|["']+$/g, '').replace(/\\/g, '/').trim().toLowerCase();
+        };
         if (tn === 'read_file' && typeof a.Path === 'string' && a.Path.trim()) {
           const tpClean = normTrackPath(a.Path);
           if (tpClean && !/SKILL\.md$/i.test(tpClean)) {
@@ -2674,7 +2693,7 @@ export function analyzeRealConversationTranscript(transcriptPath = '') {
             readFilesOrder.push(tpClean);
             if (readFilesOrder.length > 8) readFilesOrder.shift();
           }
-          const readKey = `${a.Path.trim().toLowerCase()}|${a.StartLine ?? ''}|${a.EndLine ?? ''}`;
+          const readKey = `${normPathKey(a.Path)}|${a.StartLine ?? ''}|${a.EndLine ?? ''}`;
           if (seenFileReads.has(readKey)) {
             duplicateReadCount += 1;
             turnDuplicateReadCount += 1;
@@ -2694,7 +2713,7 @@ export function analyzeRealConversationTranscript(transcriptPath = '') {
             editedFilesOrder.push(tpClean);
             if (editedFilesOrder.length > 6) editedFilesOrder.shift();
           }
-          const prefix = `${a.Path.trim().toLowerCase()}|`;
+          const prefix = `${normPathKey(a.Path)}|`;
           for (const k of [...seenFileReads]) {
             if (k.startsWith(prefix)) seenFileReads.delete(k);
           }

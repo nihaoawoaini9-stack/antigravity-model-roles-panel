@@ -510,10 +510,7 @@ let baseIdleSec = 0;
 let baseEffectiveTtlSec = 300;
 let savingGuard = false;
 let keepaliveCooldownUntil = 0;
-let compactCooldownUntil = 0;
 let canSendHostMessage = false;
-let autoCompactArmedConvId = '';
-let autoCompactFireAtMs = 0;
 let autoCompactInFlight = false;
 let autoCompactStatusNote = '';
 
@@ -552,22 +549,14 @@ function writeAutoCompactLock(convId: string, rec: AutoCompactLockRecord): void 
   }
 }
 
-function cancelAutoCompactCountdown(note = '', fromRender = false): void {
-  const wasArmed = Boolean(autoCompactArmedConvId || autoCompactFireAtMs);
-  autoCompactArmedConvId = '';
-  autoCompactFireAtMs = 0;
+function cancelAutoCompactCountdown(note = ''): void {
   autoCompactStatusNote = note;
-  if (wasArmed && !fromRender && lastData) {
-    render(lastData, true);
-  }
 }
 
 async function triggerAutoLosslessCompact(data: LiveSnapshot): Promise<void> {
   const ca = data.transcript?.compactionAdvisor;
   if (!ca || autoCompactInFlight) return;
   autoCompactInFlight = true;
-  autoCompactArmedConvId = '';
-  autoCompactFireAtMs = 0;
   writeAutoCompactLock(data.conversationId, {
     lastFiredCheckpointCount: ca.checkpointCount,
     lastFiredStepCount: data.stepCount,
@@ -597,35 +586,35 @@ async function triggerAutoLosslessCompact(data: LiveSnapshot): Promise<void> {
   }
 }
 
-function evaluateAutoLosslessCompact(data: LiveSnapshot | null, fromRender = false): void {
+function evaluateAutoLosslessCompact(data: LiveSnapshot | null): void {
   if (!data || !data.found || !data.transcript?.compactionAdvisor) {
-    cancelAutoCompactCountdown('', fromRender);
+    cancelAutoCompactCountdown('');
     return;
   }
   const autoOn = data.guard?.autoLosslessCompactEnabled !== false;
   if (!autoOn) {
-    cancelAutoCompactCountdown('', fromRender);
+    cancelAutoCompactCountdown('');
     return;
   }
   if (savingGuard || autoCompactInFlight) return;
 
   const ca = data.transcript.compactionAdvisor;
   if (ca.currentContextTokens < ca.sweetSpotTokens) {
-    cancelAutoCompactCountdown('', fromRender);
+    cancelAutoCompactCountdown('');
     return;
   }
   if (data.isRunning || data.nativeStatus === 'CASCADE_RUN_STATUS_RUNNING') {
-    cancelAutoCompactCountdown('上下文已达线 · AI 运行中，结束后自动把无损 /compact 写入剪贴板（0 Token）', fromRender);
+    cancelAutoCompactCountdown('上下文已达线 · AI 运行中，结束后自动把无损 /compact 写入剪贴板（0 Token）');
     return;
   }
   if (ca.stepsSinceLastCheckpoint < 8) {
-    cancelAutoCompactCountdown('刚压缩不久 · 暂无需压缩', fromRender);
+    cancelAutoCompactCountdown('刚压缩不久 · 暂无需压缩');
     return;
   }
 
   const idle = getLiveIdleSec();
   if (idle > 240) {
-    cancelAutoCompactCountdown('旧对话已静置超 4 分钟 · 不自动覆盖剪贴板', fromRender);
+    cancelAutoCompactCountdown('旧对话已静置超 4 分钟 · 不自动覆盖剪贴板');
     return;
   }
   if (idle < 4) {
@@ -1225,13 +1214,7 @@ function renderLosslessCompactionSection(data: LiveSnapshot): string {
       : ca.urgency === 'recommended'
       ? 'is-warn'
       : 'is-warm';
-  const compactOnCooldown = Date.now() < compactCooldownUntil;
   const autoCompactOn = data.guard?.autoLosslessCompactEnabled !== false;
-  const isArmed =
-    autoCompactOn &&
-    autoCompactArmedConvId === data.conversationId &&
-    autoCompactFireAtMs > Date.now();
-  const armedRemainSec = isArmed ? Math.max(1, Math.ceil((autoCompactFireAtMs - Date.now()) / 1000)) : 0;
   const sweetOpts = [120000, 180000, 240000, 300000];
   const lastCp = ca.lastCheckpoint;
 
@@ -1260,13 +1243,8 @@ function renderLosslessCompactionSection(data: LiveSnapshot): string {
       </div>
 
       ${
-        isArmed
-          ? `<div class="banner-warn" style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
-              <span>🤖 <b>已达黄金线且热缓存空闲，将在 <span id="auto-compact-countdown" class="mono-num">${armedRemainSec}</span> 秒后自动发送无损压缩</b>（保留全部锚点不降质）</span>
-              <button id="cancel-auto-compact-btn" class="btn" type="button">取消本次</button>
-            </div>`
-          : autoCompactOn && autoCompactStatusNote
-          ? `<div class="diag-info">🤖 自动无损压缩状态：${esc(autoCompactStatusNote)}</div>`
+        autoCompactOn && autoCompactStatusNote
+          ? `<div class="diag-info">📋 ${esc(autoCompactStatusNote)}</div>`
           : ''
       }
 
@@ -2013,20 +1991,24 @@ function renderRealControlsSection(data: LiveSnapshot): string {
       ${skillsRowHtml}
 
       <div class="cfg-bar">
-        <div class="cfg-group">
-          <span class="cfg-lbl">续温间隔</span>
-          <button class="seg-btn ${intervalSec === 0 ? 'seg-on' : ''}" data-keepalive-interval="0" type="button" ${savingGuard ? 'disabled' : ''}>自适应</button>
-          <button class="seg-btn ${intervalSec === 180 ? 'seg-on' : ''}" data-keepalive-interval="180" type="button" ${savingGuard ? 'disabled' : ''}>180s</button>
-        </div>
-        <div class="cfg-group">
-          <span class="cfg-lbl">保活上限</span>
-          ${keepaliveOpts
-            .map(
-              (n) =>
-                `<button class="seg-btn ${dart.ttlKeepaliveMaxCount === n ? 'seg-on' : ''}" data-keepalive-max="${n}" type="button" ${savingGuard ? 'disabled' : ''}>${n}次</button>`,
-            )
-            .join('')}
-        </div>
+        ${
+          dart.ttlKeepalive
+            ? `<div class="cfg-group">
+                <span class="cfg-lbl">续温间隔</span>
+                <button class="seg-btn ${intervalSec === 0 ? 'seg-on' : ''}" data-keepalive-interval="0" type="button" ${savingGuard ? 'disabled' : ''}>自适应</button>
+                <button class="seg-btn ${intervalSec === 180 ? 'seg-on' : ''}" data-keepalive-interval="180" type="button" ${savingGuard ? 'disabled' : ''}>180s</button>
+              </div>
+              <div class="cfg-group">
+                <span class="cfg-lbl">保活上限</span>
+                ${keepaliveOpts
+                  .map(
+                    (n) =>
+                      `<button class="seg-btn ${dart.ttlKeepaliveMaxCount === n ? 'seg-on' : ''}" data-keepalive-max="${n}" type="button" ${savingGuard ? 'disabled' : ''}>${n}次</button>`,
+                  )
+                  .join('')}
+              </div>`
+            : ''
+        }
         <div class="cfg-group">
           <span class="cfg-lbl">到期提醒</span>
           <button class="seg-btn ${dart.ttlDesktopNotify ? 'seg-on' : ''}" data-dart-bool="ttlDesktopNotify" data-next="${!dart.ttlDesktopNotify}" type="button" ${savingGuard ? 'disabled' : ''}>${dart.ttlDesktopNotify ? '已开' : '已关'}</button>
@@ -2124,10 +2106,8 @@ function computeRenderSignature(data: LiveSnapshot): string {
     tx?.compactionAdvisor?.urgency || '',
     tx?.compactionAdvisor?.anchors?.keyFiles?.length || 0,
     data.guard?.autoLosslessCompactEnabled !== false,
-    autoCompactArmedConvId === data.conversationId && autoCompactFireAtMs > Date.now(),
     autoCompactInFlight,
     autoCompactStatusNote,
-    Date.now() < compactCooldownUntil,
     db?.eventCount || 0,
     db?.eventSavedBytes || 0,
     db?.ghostCount || 0,
@@ -2199,11 +2179,6 @@ function updateLiveTickDom(): void {
   if (barEl) {
     barEl.style.width = `${pct}%`;
   }
-
-  const cdEl = document.getElementById('auto-compact-countdown');
-  if (cdEl && autoCompactFireAtMs > 0) {
-    cdEl.textContent = String(Math.max(0, Math.ceil((autoCompactFireAtMs - Date.now()) / 1000)));
-  }
   evaluateAutoLosslessCompact(lastData);
 }
 
@@ -2215,7 +2190,7 @@ function render(data: LiveSnapshot, forceDom = false, updateTimerAnchor = false)
     baseIdleSec = data.live.idleSec || 0;
     baseEffectiveTtlSec = data.live.effectiveTtlSec || 300;
   }
-  evaluateAutoLosslessCompact(data, true);
+  evaluateAutoLosslessCompact(data);
 
   const sig = computeRenderSignature(data);
   if (!forceDom && sig === lastRenderSig) {

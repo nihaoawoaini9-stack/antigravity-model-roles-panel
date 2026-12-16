@@ -836,7 +836,32 @@ async function collectLiveConversationSnapshot(options = {}) {
           outputLabel: formatTokensExact(s.outputTokens),
         })),
         recentTurns: tx.recentTurns || [],
-        qualityCheck: tx.qualityCheck || null,
+        qualityCheck: tx.qualityCheck
+          ? (() => {
+              const qc = { ...tx.qualityCheck, checks: tx.qualityCheck.checks.map((c) => ({ ...c })) };
+              const ctxCheck = qc.checks.find((c) => c.key === 'contextSize');
+              const cur = qc.curContextTokens || 0;
+              if (ctxCheck) {
+                const newLvl = cur >= dangerTokens ? 'alert' : cur >= sweetSpotTokens ? 'warn' : 'ok';
+                ctxCheck.level = newLvl;
+                ctxCheck.hint =
+                  newLvl === 'ok'
+                    ? `处于 ${formatTokensExact(sweetSpotTokens)} 黄金甜点区内`
+                    : newLvl === 'warn'
+                    ? `超过 ${formatTokensExact(sweetSpotTokens)}，建议适时无损 /compact`
+                    : `超过 ${formatTokensExact(dangerTokens)}，逼近自动压缩线`;
+                const lvls = qc.checks.map((c) => c.level);
+                qc.overallStatus = lvls.includes('alert') ? 'alert' : lvls.includes('warn') ? 'warn' : 'ok';
+                qc.overallLabel =
+                  qc.overallStatus === 'ok'
+                    ? '高质量 · 省流健康'
+                    : qc.overallStatus === 'warn'
+                    ? '质量稳定 · 有省流优化空间'
+                    : '检测到高耗或返工风险';
+              }
+              return qc;
+            })()
+          : null,
         compactionAdvisor,
         realFindings: tx.realFindings,
       }
@@ -1042,7 +1067,7 @@ server.registerTool(
         smartReadCapEnabled: true,
         smartReadCapLines: 260,
         blockJunkFileReads: true,
-        compactWarnTokens: 200000,
+        compactWarnTokens: 180000,
         minTokens: 40000,
         ttlSec: 300,
       });
@@ -1180,7 +1205,9 @@ server.registerTool(
         enabled: false,
         blockModelSwitch: false,
         smartReadCapEnabled: true,
-        smartReadCapLines: 280,
+        smartReadCapLines: 260,
+        blockJunkFileReads: true,
+        compactWarnTokens: 180000,
         minTokens: 40000,
         ttlSec: 300,
       });
