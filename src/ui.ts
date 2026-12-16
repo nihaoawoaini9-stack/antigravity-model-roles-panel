@@ -453,6 +453,8 @@ interface LiveSnapshot {
     autoCopyCompactOnBlock?: boolean;
     compactWarnTokens?: number;
     autoLosslessCompactEnabled?: boolean;
+    inlineCompactRemindEnabled?: boolean;
+    autoHandoffEnabled?: boolean;
     smartReadCapEnabled?: boolean;
     smartReadCapLines?: number;
     blockJunkFileReads?: boolean;
@@ -513,6 +515,8 @@ let keepaliveCooldownUntil = 0;
 let canSendHostMessage = false;
 let autoCompactInFlight = false;
 let autoCompactStatusNote = '';
+let handoffInFlight = false;
+let lastHandoffInfo: { sourceConvId: string; newConvId: string; title: string } | null = null;
 
 interface AutoCompactLockRecord {
   lastFiredCheckpointCount: number;
@@ -520,17 +524,22 @@ interface AutoCompactLockRecord {
   firedAtMs: number;
 }
 const autoCompactMemLocks = new Map<string, AutoCompactLockRecord>();
+const autoHandoffMemLocks = new Map<string, AutoCompactLockRecord>();
 
-function readAutoCompactLock(convId: string): AutoCompactLockRecord | null {
+function readScopedLock(
+  mem: Map<string, AutoCompactLockRecord>,
+  prefix: string,
+  convId: string,
+): AutoCompactLockRecord | null {
   if (!convId) return null;
-  const mem = autoCompactMemLocks.get(convId);
-  if (mem) return mem;
+  const hit = mem.get(convId);
+  if (hit) return hit;
   try {
-    const raw = window.localStorage.getItem(`agy_auto_compact_lock_${convId}`);
+    const raw = window.localStorage.getItem(`${prefix}${convId}`);
     if (!raw) return null;
     const obj = JSON.parse(raw) as AutoCompactLockRecord;
     if (obj && Number.isFinite(obj.firedAtMs)) {
-      autoCompactMemLocks.set(convId, obj);
+      mem.set(convId, obj);
       return obj;
     }
   } catch {
@@ -539,14 +548,35 @@ function readAutoCompactLock(convId: string): AutoCompactLockRecord | null {
   return null;
 }
 
-function writeAutoCompactLock(convId: string, rec: AutoCompactLockRecord): void {
+function writeScopedLock(
+  mem: Map<string, AutoCompactLockRecord>,
+  prefix: string,
+  convId: string,
+  rec: AutoCompactLockRecord,
+): void {
   if (!convId) return;
-  autoCompactMemLocks.set(convId, rec);
+  mem.set(convId, rec);
   try {
-    window.localStorage.setItem(`agy_auto_compact_lock_${convId}`, JSON.stringify(rec));
+    window.localStorage.setItem(`${prefix}${convId}`, JSON.stringify(rec));
   } catch {
     // ignore storage errors
   }
+}
+
+function readAutoCompactLock(convId: string): AutoCompactLockRecord | null {
+  return readScopedLock(autoCompactMemLocks, 'agy_auto_compact_lock_', convId);
+}
+
+function writeAutoCompactLock(convId: string, rec: AutoCompactLockRecord): void {
+  writeScopedLock(autoCompactMemLocks, 'agy_auto_compact_lock_', convId, rec);
+}
+
+function readAutoHandoffLock(convId: string): AutoCompactLockRecord | null {
+  return readScopedLock(autoHandoffMemLocks, 'agy_auto_handoff_lock_', convId);
+}
+
+function writeAutoHandoffLock(convId: string, rec: AutoCompactLockRecord): void {
+  writeScopedLock(autoHandoffMemLocks, 'agy_auto_handoff_lock_', convId, rec);
 }
 
 function cancelAutoCompactCountdown(note = ''): void {
@@ -586,17 +616,103 @@ async function triggerAutoLosslessCompact(data: LiveSnapshot): Promise<void> {
   }
 }
 
+async function triggerHandoffNewConversation(data: LiveSnapshot, isAuto = false): Promise<void> {
+  if (!data?.conversationId || handoffInFlight) return;
+  const ca = data.transcript?.compactionAdvisor;
+  handoffInFlight = true;
+  if (isAuto) {
+    writeAutoHandoffLock(data.conversationId, {
+      lastFiredCheckpointCount: ca?.checkpointCount || 0,
+      lastFiredStepCount: data.stepCount || 0,
+      firedAtMs: Date.now(),
+    });
+  }
+  if (lastData) render(lastData, true);
+  try {
+    const res = await app.callServerTool({
+      name: 'handoff_new_conversation',
+      arguments: {
+        ...(pinnedUrlConvId ? { conversationId: pinnedUrlConvId } : {}),
+        prevConversationId: data.conversationId,
+        mode: 'ready',
+      },
+    });
+    const sc = (res?.structuredContent || {}) as {
+      ok?: boolean;
+      created?: boolean;
+      needsClientFallback?: boolean;
+      conversationId?: string;
+      sourceConversationId?: string;
+      title?: string;
+      promptText?: string;
+      reason?: string;
+    };
+    const sourceConvId = sc.sourceConversationId || data.conversationId;
+    const title = sc.title || '接力 · 继续任务';
+    let created = Boolean(sc.created);
+    let newConvId = sc.conversationId || '';
+
+    if (!created && sc.needsClientFallback && sc.promptText) {
+      const caps = app.getHostCapabilities?.();
+      if (!caps || caps.message) {
+        const sendRes = await app.sendMessage({
+          role: 'user',
+          content: [{ type: 'text', text: sc.promptText }],
+          _meta: { 'com.google.antigravity/message': { target: 'new' } },
+        } as Parameters<typeof app.sendMessage>[0]);
+        if (!sendRes?.isError) {
+          created = true;
+          const meta = (sendRes as { _meta?: Record<string, { conversationId?: string }> })?._meta;
+          newConvId = meta?.['com.google.antigravity/message']?.conversationId || '';
+        }
+      }
+    }
+
+    if (created) {
+      writeAutoHandoffLock(sourceConvId, {
+        lastFiredCheckpointCount: ca?.checkpointCount || 0,
+        lastFiredStepCount: data.stepCount || 0,
+        firedAtMs: Date.now(),
+      });
+      lastHandoffInfo = { sourceConvId, newConvId, title };
+      setToast(
+        `${isAuto ? '🚀 达线已自动新建接力对话' : '🚀 已新建无损接力对话'}：${title}${newConvId ? ` (#${newConvId.slice(0, 8)})` : ''} · 请在左侧点开`,
+        8000,
+      );
+    } else if (!isAuto) {
+      if (sc.promptText) {
+        await app.callServerTool({
+          name: 'copy_compact_command',
+          arguments: { text: sc.promptText, rawText: true },
+        });
+        setToast('⚠ 当前视图暂不支持直接建新对话，已将无损接力摘要复制到剪贴板', 7000);
+      } else {
+        setToast(`⚠ 创建新对话失败：${sc.reason || '未知错误'}`, 6000);
+      }
+    }
+  } catch (err) {
+    console.error('handoff_new_conversation failed:', err);
+    if (!isAuto) {
+      setToast('⚠ 创建无损接力对话失败，请稍后重试', 6000);
+    }
+  } finally {
+    handoffInFlight = false;
+    if (lastData) render(lastData, true);
+  }
+}
+
 function evaluateAutoLosslessCompact(data: LiveSnapshot | null): void {
   if (!data || !data.found || !data.transcript?.compactionAdvisor) {
     cancelAutoCompactCountdown('');
     return;
   }
   const autoOn = data.guard?.autoLosslessCompactEnabled !== false;
-  if (!autoOn) {
+  const autoHandoffOn = data.guard?.autoHandoffEnabled === true;
+  if (!autoOn && !autoHandoffOn) {
     cancelAutoCompactCountdown('');
     return;
   }
-  if (savingGuard || autoCompactInFlight) return;
+  if (savingGuard) return;
 
   const ca = data.transcript.compactionAdvisor;
   if (ca.currentContextTokens < ca.sweetSpotTokens) {
@@ -604,17 +720,19 @@ function evaluateAutoLosslessCompact(data: LiveSnapshot | null): void {
     return;
   }
   if (data.isRunning || data.nativeStatus === 'CASCADE_RUN_STATUS_RUNNING') {
-    cancelAutoCompactCountdown('上下文已达线 · AI 运行中，结束后自动把无损 /compact 写入剪贴板（0 Token）');
+    cancelAutoCompactCountdown(
+      autoOn ? '上下文已达线 · 结束后自动备好无损 /compact 到剪贴板（0 Token）' : '',
+    );
     return;
   }
   if (ca.stepsSinceLastCheckpoint < 8) {
-    cancelAutoCompactCountdown('刚压缩不久 · 暂无需压缩');
+    cancelAutoCompactCountdown(autoOn ? '刚压缩不久 · 暂无需压缩' : '');
     return;
   }
 
   const idle = getLiveIdleSec();
   if (idle > 240) {
-    cancelAutoCompactCountdown('旧对话已静置超 4 分钟 · 不自动覆盖剪贴板');
+    cancelAutoCompactCountdown(autoOn ? '旧对话已静置超 4 分钟 · 不自动覆盖剪贴板' : '');
     return;
   }
   if (idle < 4) {
@@ -622,21 +740,30 @@ function evaluateAutoLosslessCompact(data: LiveSnapshot | null): void {
   }
 
   const now = Date.now();
-  const lock = readAutoCompactLock(data.conversationId);
-  if (lock) {
-    if (now - lock.firedAtMs < 180000) {
-      return;
-    }
-    if (
-      ca.checkpointCount <= lock.lastFiredCheckpointCount &&
-      data.stepCount < lock.lastFiredStepCount + 12
-    ) {
-      return;
+  if (autoOn && !autoCompactInFlight) {
+    const lock = readAutoCompactLock(data.conversationId);
+    const clipBlocked =
+      lock &&
+      (now - lock.firedAtMs < 180000 ||
+        (ca.checkpointCount <= lock.lastFiredCheckpointCount &&
+          data.stepCount < lock.lastFiredStepCount + 12));
+    if (!clipBlocked) {
+      // Zero-token auto clipboard preload! Never sends a plain message via sendMessage.
+      void triggerAutoLosslessCompact(data);
     }
   }
 
-  // Zero-token auto clipboard preload! Never sends a plain message via sendMessage.
-  void triggerAutoLosslessCompact(data);
+  if (autoHandoffOn && !handoffInFlight && idle >= 6) {
+    const hLock = readAutoHandoffLock(data.conversationId);
+    const handoffBlocked =
+      hLock &&
+      (now - hLock.firedAtMs < 300000 ||
+        (ca.checkpointCount <= hLock.lastFiredCheckpointCount &&
+          data.stepCount < hLock.lastFiredStepCount + 20));
+    if (!handoffBlocked) {
+      void triggerHandoffNewConversation(data, true);
+    }
+  }
 }
 let toastMsg = '';
 let toastTimer: number | null = null;
@@ -1215,6 +1342,10 @@ function renderLosslessCompactionSection(data: LiveSnapshot): string {
       ? 'is-warn'
       : 'is-warm';
   const autoCompactOn = data.guard?.autoLosslessCompactEnabled !== false;
+  const inlineRemindOn = data.guard?.inlineCompactRemindEnabled !== false;
+  const autoHandoffOn = data.guard?.autoHandoffEnabled === true;
+  const handoffBanner =
+    lastHandoffInfo && lastHandoffInfo.sourceConvId === data.conversationId ? lastHandoffInfo : null;
   const sweetOpts = [120000, 180000, 240000, 300000];
   const lastCp = ca.lastCheckpoint;
 
@@ -1238,9 +1369,16 @@ function renderLosslessCompactionSection(data: LiveSnapshot): string {
           ${autoCompactOn ? '<span class="state-chip is-warm">📋 到线自动备好剪贴板 (0 Token)</span>' : '<span class="state-chip is-idle">手动复制</span>'}
         </div>
         <div class="btn-group">
-          <button id="copy-lossless-compact-btn" class="btn ${ca.urgency === 'urgent' || ca.urgency === 'recommended' ? 'btn-amber' : 'btn-blue'}" type="button" ${savingGuard ? 'disabled' : ''} title="${esc(ca.losslessCompactCmd)}">📋 复制无损 /compact（0 Token）</button>
+          <button id="copy-lossless-compact-btn" class="btn ${ca.urgency === 'urgent' || ca.urgency === 'recommended' ? 'btn-amber' : 'btn-blue'}" type="button" ${savingGuard ? 'disabled' : ''} title="${esc(ca.losslessCompactCmd)}">📋 复制无损 /compact</button>
+          <button id="handoff-new-conv-btn" class="btn btn-green" type="button" ${savingGuard || handoffInFlight ? 'disabled' : ''}>${handoffInFlight ? '⏳ 创建中...' : '🚀 无损新对话接力'}</button>
         </div>
       </div>
+
+      ${
+        handoffBanner
+          ? `<div class="banner-ok">🚀 已新建接力对话：<b>${esc(handoffBanner.title)}</b>${handoffBanner.newConvId ? ` (<code>#${esc(handoffBanner.newConvId.slice(0, 8))}</code>)` : ''} · 在左侧列表点开继续</div>`
+          : ''
+      }
 
       ${
         autoCompactOn && autoCompactStatusNote
@@ -1295,11 +1433,19 @@ function renderLosslessCompactionSection(data: LiveSnapshot): string {
 
       <div class="cfg-bar">
         <div class="cfg-group">
-          <span class="cfg-lbl">到线自动备好剪贴板</span>
-          <button class="seg-btn ${autoCompactOn ? 'seg-on' : ''}" data-guard-bool="autoLosslessCompactEnabled" data-next="${!autoCompactOn}" type="button" ${savingGuard ? 'disabled' : ''}>${autoCompactOn ? '📋 已开启（0 Token 自动复制，Ctrl+V 回车即压缩）' : '已关闭'}</button>
+          <span class="cfg-lbl">到线自动复制</span>
+          <button class="seg-btn ${autoCompactOn ? 'seg-on' : ''}" data-guard-bool="autoLosslessCompactEnabled" data-next="${!autoCompactOn}" type="button" ${savingGuard ? 'disabled' : ''}>${autoCompactOn ? '已开' : '已关'}</button>
         </div>
         <div class="cfg-group">
-          <span class="cfg-lbl">黄金压缩线 (纯数字 tokens)</span>
+          <span class="cfg-lbl">到线行内提醒</span>
+          <button class="seg-btn ${inlineRemindOn ? 'seg-on' : ''}" data-guard-bool="inlineCompactRemindEnabled" data-next="${!inlineRemindOn}" type="button" ${savingGuard ? 'disabled' : ''}>${inlineRemindOn ? '已开' : '已关'}</button>
+        </div>
+        <div class="cfg-group">
+          <span class="cfg-lbl">到线自动建新对话</span>
+          <button class="seg-btn ${autoHandoffOn ? 'seg-on' : ''}" data-guard-bool="autoHandoffEnabled" data-next="${!autoHandoffOn}" type="button" ${savingGuard ? 'disabled' : ''}>${autoHandoffOn ? '已开' : '已关'}</button>
+        </div>
+        <div class="cfg-group">
+          <span class="cfg-lbl">黄金压缩线</span>
           ${sweetOpts
             .map(
               (v) =>
@@ -1798,7 +1944,7 @@ function renderRealTokenLedgerAndStream(data: LiveSnapshot): string {
           <span id="guard-warmth-chip" class="state-chip ${warmCls}">${esc(warmText)}</span>
         </div>
         <div class="btn-group">
-          <button id="copy-compact-btn" class="btn ${live.totalContextTokens >= (live.compactWarnTokens || 420000) ? 'btn-amber' : ''}" type="button" ${savingGuard ? 'disabled' : ''} title="${esc(live.recommendedCompactCmd || '/compact 继续')}">📋 复制 /compact</button>
+          <button id="copy-compact-btn" class="btn ${live.totalContextTokens >= (live.compactWarnTokens || 180000) ? 'btn-amber' : ''}" type="button" ${savingGuard ? 'disabled' : ''} title="${esc(live.recommendedCompactCmd || '/compact 继续')}">📋 复制 /compact</button>
           ${guard.enabled ? `<button id="bypass-once-btn" class="btn btn-green" type="button" ${savingGuard ? 'disabled' : ''}>放行本次</button>` : ''}
           <button id="optimal-preset-btn" class="btn ${!isExtreme ? 'btn-blue' : ''}" type="button" ${savingGuard ? 'disabled' : ''}>平衡档</button>
           <button id="extreme-99-btn" class="btn ${isExtreme ? 'btn-99-on' : 'btn-99'}" type="button" ${savingGuard ? 'disabled' : ''}>${isExtreme ? '⚡ 极省+99%已开' : '⚡ 极省+99%档'}</button>
@@ -2027,6 +2173,10 @@ function renderRealControlsSection(data: LiveSnapshot): string {
                       `<button class="seg-btn ${guard.minTokens === v ? 'seg-on' : ''}" data-min-tokens="${v}" type="button" ${savingGuard ? 'disabled' : ''}>${v}</button>`,
                   )
                   .join('')}
+              </div>
+              <div class="cfg-group">
+                <span class="cfg-lbl">切模型强拦</span>
+                <button class="seg-btn ${guard.blockModelSwitch ? 'seg-on' : ''}" data-guard-bool="blockModelSwitch" data-next="${!guard.blockModelSwitch}" type="button" ${savingGuard ? 'disabled' : ''}>${guard.blockModelSwitch ? '已开' : '已关'}</button>
               </div>`
             : ''
         }
@@ -2106,8 +2256,12 @@ function computeRenderSignature(data: LiveSnapshot): string {
     tx?.compactionAdvisor?.urgency || '',
     tx?.compactionAdvisor?.anchors?.keyFiles?.length || 0,
     data.guard?.autoLosslessCompactEnabled !== false,
+    data.guard?.inlineCompactRemindEnabled !== false,
+    data.guard?.autoHandoffEnabled === true,
     autoCompactInFlight,
     autoCompactStatusNote,
+    handoffInFlight,
+    lastHandoffInfo?.newConvId || '',
     db?.eventCount || 0,
     db?.eventSavedBytes || 0,
     db?.ghostCount || 0,
@@ -2129,8 +2283,10 @@ function computeRenderSignature(data: LiveSnapshot): string {
     data.dart.readGuardHeadOverwrite,
     data.dart.readGuardMode,
     data.guard.enabled,
+    data.guard.blockModelSwitch,
     data.guard.minTokens,
     data.guard.smartReadCapEnabled,
+    data.guard.blockJunkFileReads !== false,
     savingGuard,
     kaOnCooldown,
     toastMsg,
@@ -2347,6 +2503,9 @@ function render(data: LiveSnapshot, forceDom = false, updateTimerAnchor = false)
   });
   document.getElementById('copy-lossless-compact-btn')?.addEventListener('click', () => {
     void handleCopyLosslessCompact();
+  });
+  document.getElementById('handoff-new-conv-btn')?.addEventListener('click', () => {
+    if (lastData) void triggerHandoffNewConversation(lastData, false);
   });
 
   rootEl.querySelectorAll<HTMLButtonElement>('[data-compact-warn]').forEach((el) => {

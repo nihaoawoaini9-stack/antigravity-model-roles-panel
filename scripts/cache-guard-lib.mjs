@@ -54,14 +54,16 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const PLUGIN_ROOT = path.resolve(__dirname, '..');
 
 export const DEFAULT_GUARD_CONFIG = Object.freeze({
-  enabled: false,
-  minTokens: 40000,
+  enabled: true,
+  minTokens: 100000,
   ttlSec: 300,
-  blockModelSwitch: false,
+  blockModelSwitch: true,
   doubleSendWindowSec: 180,
   autoCopyCompactOnBlock: true,
   compactWarnTokens: 180000,
-  autoLosslessCompactEnabled: false,
+  autoLosslessCompactEnabled: true,
+  inlineCompactRemindEnabled: true,
+  autoHandoffEnabled: false,
   smartReadCapEnabled: true,
   smartReadCapLines: 260,
   blockJunkFileReads: true,
@@ -176,6 +178,10 @@ export function getGuardBypassPath() {
   return path.join(getStateDir(), 'guard-bypass.json');
 }
 
+export function getCompactRemindStatePath() {
+  return path.join(getStateDir(), 'compact-remind-state.json');
+}
+
 export function getBaselinePath() {
   return path.join(getStateDir(), 'cache-baseline.json');
 }
@@ -258,6 +264,14 @@ export function readGuardConfig() {
         typeof raw.autoLosslessCompactEnabled === 'boolean'
           ? raw.autoLosslessCompactEnabled
           : DEFAULT_GUARD_CONFIG.autoLosslessCompactEnabled,
+      inlineCompactRemindEnabled:
+        typeof raw.inlineCompactRemindEnabled === 'boolean'
+          ? raw.inlineCompactRemindEnabled
+          : DEFAULT_GUARD_CONFIG.inlineCompactRemindEnabled,
+      autoHandoffEnabled:
+        typeof raw.autoHandoffEnabled === 'boolean'
+          ? raw.autoHandoffEnabled
+          : DEFAULT_GUARD_CONFIG.autoHandoffEnabled,
       smartReadCapEnabled:
         typeof raw.smartReadCapEnabled === 'boolean'
           ? raw.smartReadCapEnabled
@@ -296,6 +310,12 @@ export function saveGuardConfig(patch = {}) {
       : {}),
     ...(typeof patch.autoLosslessCompactEnabled === 'boolean'
       ? { autoLosslessCompactEnabled: patch.autoLosslessCompactEnabled }
+      : {}),
+    ...(typeof patch.inlineCompactRemindEnabled === 'boolean'
+      ? { inlineCompactRemindEnabled: patch.inlineCompactRemindEnabled }
+      : {}),
+    ...(typeof patch.autoHandoffEnabled === 'boolean'
+      ? { autoHandoffEnabled: patch.autoHandoffEnabled }
       : {}),
     ...(typeof patch.smartReadCapEnabled === 'boolean'
       ? { smartReadCapEnabled: patch.smartReadCapEnabled }
@@ -3203,6 +3223,7 @@ export function analyzeRealConversationTranscript(transcriptPath = '') {
     anchors: {
       recentGoals: latestGoalsArr,
       keyFiles: keyFileLabels,
+      keyFilePaths: keyFilesMerged.slice(0, 8),
       touchedSkills: touchedSkillsArr,
       lastVerifyCmd,
       lastTurnErrorHint,
@@ -3808,4 +3829,207 @@ export function deployWorkspaceIgnores() {
   }
   cachedProjectsScan = { at: 0, dirs: [] };
   return { created, ...getWorkspaceIgnoreStatus() };
+}
+
+function cleanPendingPromptText(promptText) {
+  let clean = String(promptText || '')
+    .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, '')
+    .replace(/<USER_REQUEST>|<\/USER_REQUEST>/gi, '')
+    .replace(/\r?\n+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  clean = clean.replace(/^\/compact\b\s*/i, '').trim();
+  return clean;
+}
+
+export function tryBuildFastLosslessCompactCmd(transcriptPath, pendingPrompt = '') {
+  const effectivePath = resolveCompactTranscriptPath(transcriptPath);
+  const cleanPrompt = cleanPendingPromptText(pendingPrompt);
+  let baseCmd = '';
+  let checkpointCount = 0;
+  try {
+    if (effectivePath && fs.existsSync(effectivePath)) {
+      const st = fs.statSync(effectivePath);
+      if (st.isFile() && st.size > 0 && st.size <= 16 * 1024 * 1024) {
+        const tx = analyzeRealConversationTranscript(effectivePath);
+        baseCmd = tx?.compactionAdvisor?.losslessCompactCmd || '';
+        checkpointCount = Number(tx?.compactionAdvisor?.checkpointCount || 0);
+      }
+    }
+  } catch {
+    baseCmd = '';
+  }
+  if (!baseCmd) {
+    return { cmd: buildCompactCommand(cleanPrompt), lossless: false, checkpointCount };
+  }
+  if (!cleanPrompt || baseCmd.includes(cleanPrompt.slice(0, 48))) {
+    return { cmd: baseCmd.slice(0, 3500), lossless: true, checkpointCount };
+  }
+  const merged = `${baseCmd} 当前待办：${cleanPrompt}`;
+  return { cmd: merged.length > 3500 ? merged.slice(0, 3500).trim() : merged, lossless: true, checkpointCount };
+}
+
+export function buildLosslessHandoffPayload({
+  conversationId = '',
+  conversationTitle = '',
+  workspacePath = '',
+  anchors = null,
+  currentContextTokens = 0,
+  transcriptPath = '',
+  pendingUserInput = '',
+  mode = 'ready',
+} = {}) {
+  const cleanTitle =
+    String(conversationTitle || '')
+      .replace(/^(?:接力\s*·\s*)+/, '')
+      .replace(/\r?\n+/g, ' ')
+      .trim()
+      .slice(0, 48) || '继续任务';
+  const title = `接力 · ${cleanTitle}`;
+  const a = anchors && typeof anchors === 'object' ? anchors : {};
+  const goals = Array.isArray(a.recentGoals) ? a.recentGoals.filter(Boolean).slice(-3) : [];
+  const files =
+    Array.isArray(a.keyFilePaths) && a.keyFilePaths.length > 0
+      ? a.keyFilePaths.filter(Boolean).slice(0, 8)
+      : Array.isArray(a.keyFiles)
+      ? a.keyFiles.filter(Boolean).slice(0, 8)
+      : [];
+  const skills = Array.isArray(a.touchedSkills) ? a.touchedSkills.filter(Boolean).slice(0, 8) : [];
+  const errHint = String(a.lastTurnErrorHint || '').trim();
+  const verifyCmd = String(a.lastVerifyCmd || '').trim();
+  const pending = cleanPendingPromptText(pendingUserInput);
+
+  const lines = [
+    `【无损接力新对话】来源：${conversationId ? `[${cleanTitle}](conversation://${conversationId})` : cleanTitle}${currentContextTokens > 0 ? `（原上下文 ${formatTokensExact(currentContextTokens)} tokens）` : ''}`,
+  ];
+  if (workspacePath) {
+    lines.push(`- 工作区：\`${workspacePath}\``);
+  }
+  lines.push(
+    goals.length > 0
+      ? `- 核心目标与约束：${goals.join('；')}`
+      : '- 核心目标与约束：承接原对话当前任务目标与约束',
+  );
+  if (files.length > 0) {
+    lines.push(`- 关键文件（免整文件重读，按需行范围查阅）：${files.map((f) => `\`${f}\``).join('、')}`);
+  }
+  if (skills.length > 0) {
+    lines.push(`- 已读 Skill（除非改动否则免重复读）：${skills.join('、')}`);
+  }
+  if (errHint) {
+    lines.push(`- 未闭环报错：${errHint}`);
+  } else if (verifyCmd) {
+    lines.push(`- 最近验证命令：\`${verifyCmd}\``);
+  }
+  if (transcriptPath) {
+    lines.push(`- 历史轨迹（仅缺关键细节时按需定向检索）：\`${transcriptPath}\``);
+  }
+  if (pending) {
+    lines.push(`- 待处理指令：${pending}`);
+  }
+  lines.push(
+    mode === 'continue'
+      ? '请直接高质量继续上述未完成任务，不要重复整文件读取已确认内容。'
+      : '请勿调用任何工具、勿修改任何文件、勿重读上述文件；仅用 1 句话（不超过 40 字）确认已接管核心目标与关键路径，等待我下一条指令。',
+  );
+
+  return { title, promptText: lines.join('\n') };
+}
+
+export async function createAntigravityHandoffConversation({
+  sourceConversationId = '',
+  title = '接力 · 继续任务',
+  model = '',
+  promptText = '',
+  lsAddress = process.env.ANTIGRAVITY_LS_ADDRESS || '',
+  csrfToken = process.env.ANTIGRAVITY_CSRF_TOKEN || '',
+} = {}) {
+  const addr = String(lsAddress || '').trim();
+  const token = String(csrfToken || '').trim();
+  if (!addr || !token) {
+    return { ok: false, reason: 'missing_ls_env', needsClientFallback: true };
+  }
+  const baseUrl = `http://${addr}/product.v1.ConversationService`;
+  const headers = {
+    'Content-Type': 'application/json',
+    'Connect-Protocol-Version': '1',
+    'x-antigravity-csrf-token': token,
+  };
+
+  let projectId = '';
+  let environmentId = '';
+  if (sourceConversationId) {
+    try {
+      const getRes = await fetch(`${baseUrl}/GetConversation`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ conversationId: sourceConversationId }),
+        signal: AbortSignal.timeout(4000),
+      });
+      if (getRes.ok) {
+        const meta = (await getRes.json())?.metadata || {};
+        const pid = String(meta.projectId || '').trim();
+        if (pid && pid !== 'outside-of-project') {
+          projectId = pid;
+          environmentId = String(meta.environmentId || '').trim();
+        }
+      }
+    } catch {
+      // proceed without inherited projectId
+    }
+  }
+
+  const cleanModel = String(model || '').trim();
+  const body = {
+    title,
+    tags: ['handoff', 'model-roles-panel'],
+    ...(promptText ? { prompt: [{ text: promptText }] } : {}),
+    ...(projectId ? { projectId } : {}),
+    ...(projectId && environmentId ? { environmentId } : {}),
+    ...(cleanModel && cleanModel !== 'auto' && cleanModel !== '__checkpoint__' ? { model: cleanModel } : {}),
+  };
+
+  const postCreate = async (payloadBody) => {
+    const res = await fetch(`${baseUrl}/CreateConversation`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payloadBody),
+      signal: AbortSignal.timeout(8000),
+    });
+    const text = await res.text();
+    let json = null;
+    try {
+      json = JSON.parse(text);
+    } catch {}
+    return { ok: res.ok, status: res.status, json, text };
+  };
+
+  try {
+    let r = await postCreate(body);
+    if (!r.ok && body.model) {
+      const retryBody = { ...body };
+      delete retryBody.model;
+      r = await postCreate(retryBody);
+    }
+    if (!r.ok) {
+      return {
+        ok: false,
+        reason: `http_${r.status}: ${String(r.json?.message || r.text || '').slice(0, 120)}`,
+        needsClientFallback: true,
+      };
+    }
+    const conv = r.json?.conversation || r.json || {};
+    return {
+      ok: true,
+      conversationId: String(conv.id || ''),
+      title: String(conv.annotations?.title || title),
+      projectId,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      reason: String(err?.message || err || 'fetch_failed').slice(0, 120),
+      needsClientFallback: true,
+    };
+  }
 }

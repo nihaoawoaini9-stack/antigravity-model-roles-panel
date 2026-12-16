@@ -6,6 +6,7 @@ import {
   copyTextToClipboard,
   extractSkillFromSinglePath,
   formatTokensExact,
+  getCompactRemindStatePath,
   getStateDir,
   inspectTranscriptCacheTail,
   readAgyDartConfig,
@@ -13,6 +14,7 @@ import {
   recordBlockedEvent,
   recordSmartReadCapSave,
   resolveCompactTranscriptPath,
+  tryBuildFastLosslessCompactCmd,
   writeJsonAtomic,
 } from './cache-guard-lib.mjs';
 
@@ -198,8 +200,8 @@ function evaluateSmartReadSaver(payload) {
   return null;
 }
 
-function evaluateColdRefillGuard(payload) {
-  if (payload.hookEventName !== 'PreInvocation') return null;
+function evaluateColdRefillGuard(payload, topLevel) {
+  if (!topLevel || payload.hookEventName !== 'PreInvocation') return null;
   // Only guard the first LLM call of a user prompt, never mid-tool-loop steps
   const invNum = Number(payload.invocationNum);
   if (Number.isFinite(invNum) && invNum > 0) return null;
@@ -245,7 +247,8 @@ function evaluateColdRefillGuard(payload) {
   }
   const reasonText = reasons.join('，且');
 
-  const compactCmd = buildCompactCommand(promptText);
+  const fastCompact = tryBuildFastLosslessCompactCmd(payload.transcriptPath, promptText);
+  const compactCmd = fastCompact.cmd || buildCompactCommand(promptText);
   const autoCopied = guard.autoCopyCompactOnBlock ? copyTextToClipboard(compactCmd) : false;
   const previewCmd = compactCmd.length > 120 ? `${compactCmd.slice(0, 120)}...` : compactCmd;
 
@@ -273,6 +276,94 @@ function evaluateColdRefillGuard(payload) {
       },
     ],
     terminationBehavior: 'terminate',
+  };
+}
+
+function readCompactRemindState() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(getCompactRemindStatePath(), 'utf8'));
+    return raw && typeof raw === 'object' ? raw : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeCompactRemindState(state) {
+  const entries = Object.entries(state).sort((a, b) => Number(b[1]?.ts || 0) - Number(a[1]?.ts || 0));
+  const bounded = Object.fromEntries(entries.slice(0, 64));
+  writeJsonAtomic(getCompactRemindStatePath(), bounded);
+}
+
+function evaluateInlineCompactReminder(payload, topLevel) {
+  if (!topLevel || payload.hookEventName !== 'PreInvocation') return null;
+  const invNum = Number(payload.invocationNum);
+  if (Number.isFinite(invNum) && invNum > 0) return null;
+
+  const guard = readGuardConfig();
+  const remindOn = guard.inlineCompactRemindEnabled !== false;
+  const autoClipOn = guard.autoLosslessCompactEnabled === true;
+  if (!remindOn && !autoClipOn) return null;
+
+  const promptText = String(payload.lastUserInput || '');
+  if (isExemptUserInput(promptText)) return null;
+
+  const convId = String(payload.conversationId || '').trim();
+  if (!convId || !payload.transcriptPath) return null;
+
+  const warnLine = guard.compactWarnTokens || 180000;
+  const tail = inspectTranscriptCacheTail(payload.transcriptPath, 262144);
+  const curTokens = tail.hasData ? Number(tail.totalContextTokens || 0) : 0;
+
+  const state = readCompactRemindState();
+  if (curTokens < warnLine) {
+    if (state[convId]) {
+      delete state[convId];
+      try {
+        writeCompactRemindState(state);
+      } catch {}
+    }
+    return null;
+  }
+
+  const now = Date.now();
+  const stepIdx = Number(payload.initialNumSteps || 0);
+  const prev = state[convId];
+  if (prev && (now - Number(prev.ts || 0) < 180000 || stepIdx < Number(prev.stepIdx || 0) + 12)) {
+    return null;
+  }
+
+  let copied = false;
+  if (autoClipOn) {
+    const fastCompact = tryBuildFastLosslessCompactCmd(payload.transcriptPath);
+    if (fastCompact.cmd) {
+      copied = copyTextToClipboard(fastCompact.cmd);
+    }
+  }
+
+  state[convId] = { ts: now, stepIdx, tokens: curTokens, copied };
+  try {
+    writeCompactRemindState(state);
+  } catch {}
+
+  if (!remindOn) return null;
+
+  const clipNote = copied
+    ? '已自动将无损 `/compact` 写入剪贴板（0 token），本轮结束后在输入框按 `Ctrl+V` 回车即可真压缩；'
+    : '可在侧边栏点 **复制无损 `/compact`**；';
+  const md = `> **🗜️ 强化命中 · 当前上下文 ${formatTokensExact(curTokens)} tokens**（黄金线 ${formatTokensExact(warnLine)}）· ${clipNote}也可点 **🚀 无损新对话接力** 直接切换全新上下文。`;
+
+  return {
+    injectSteps: [
+      {
+        systemMessage: {
+          systemMessage: '',
+          metadata: {
+            user_markdown: md,
+          },
+        },
+      },
+    ],
+    terminationBehavior: '',
   };
 }
 
@@ -399,9 +490,14 @@ function main() {
       if (readSaveDecision) {
         output = readSaveDecision;
       } else {
-        const blockDecision = evaluateColdRefillGuard(payload);
+        const blockDecision = evaluateColdRefillGuard(payload, topLevel);
         if (blockDecision) {
           output = blockDecision;
+        } else {
+          const remindDecision = evaluateInlineCompactReminder(payload, topLevel);
+          if (remindDecision) {
+            output = remindDecision;
+          }
         }
       }
     } catch {

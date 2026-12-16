@@ -9,7 +9,9 @@ import {
   analyzeConversationSkillInvocations,
   analyzeRealConversationTranscript,
   buildCompactCommand,
+  buildLosslessHandoffPayload,
   copyTextToClipboard,
+  createAntigravityHandoffConversation,
   deployWorkspaceIgnores,
   findNewestNativeTopLevelConversation,
   formatTokensExact,
@@ -1034,6 +1036,8 @@ server.registerTool(
       autoCopyCompactOnBlock: z.boolean().optional(),
       compactWarnTokens: z.number().optional(),
       autoLosslessCompactEnabled: z.boolean().optional(),
+      inlineCompactRemindEnabled: z.boolean().optional(),
+      autoHandoffEnabled: z.boolean().optional(),
       smartReadCapEnabled: z.boolean().optional(),
       blockJunkFileReads: z.boolean().optional(),
       stablePrefixOnly: z.boolean().optional(),
@@ -1062,25 +1066,21 @@ server.registerTool(
     let nextDart;
     if (args.applyExtreme99Preset) {
       saveGuardConfig({
-        enabled: false,
-        blockModelSwitch: false,
         smartReadCapEnabled: true,
         smartReadCapLines: 260,
         blockJunkFileReads: true,
         compactWarnTokens: 180000,
-        minTokens: 40000,
+        autoLosslessCompactEnabled: true,
+        inlineCompactRemindEnabled: true,
         ttlSec: 300,
       });
       nextDart = updateAgyDartConfig({ applyExtreme99Preset: true });
     } else if (args.applyOptimalPreset) {
       saveGuardConfig({
-        enabled: false,
-        blockModelSwitch: false,
         smartReadCapEnabled: true,
         smartReadCapLines: 300,
         blockJunkFileReads: true,
         compactWarnTokens: 250000,
-        minTokens: 60000,
         ttlSec: 300,
       });
       nextDart = updateAgyDartConfig({ applyOptimalPreset: true });
@@ -1093,6 +1093,8 @@ server.registerTool(
         autoCopyCompactOnBlock: args.autoCopyCompactOnBlock,
         compactWarnTokens: args.compactWarnTokens,
         autoLosslessCompactEnabled: args.autoLosslessCompactEnabled,
+        inlineCompactRemindEnabled: args.inlineCompactRemindEnabled,
+        autoHandoffEnabled: args.autoHandoffEnabled,
         smartReadCapEnabled: args.smartReadCapEnabled,
         blockJunkFileReads: args.blockJunkFileReads,
       });
@@ -1154,6 +1156,7 @@ server.registerTool(
     description: 'Copy a live lossless anchor-preserving /compact command to the host clipboard (app-only).',
     inputSchema: {
       text: z.string().optional(),
+      rawText: z.boolean().optional(),
       conversationId: z.string().optional(),
       prevConversationId: z.string().optional(),
     },
@@ -1165,7 +1168,7 @@ server.registerTool(
     const raw = typeof args?.text === 'string' && args.text.trim() ? args.text.trim() : '';
     let cmd = '';
     if (raw) {
-      cmd = raw.startsWith('/compact') ? raw : buildCompactCommand(raw);
+      cmd = args?.rawText || raw.startsWith('/compact') ? raw : buildCompactCommand(raw);
     } else {
       const hostMetaId = extractHostMetaConvId(extra);
       const snap = await collectLiveConversationSnapshot({
@@ -1179,6 +1182,86 @@ server.registerTool(
     return {
       content: [{ type: 'text', text: JSON.stringify({ ok: copied, copied, text: cmd }) }],
       structuredContent: { ok: copied, copied, text: cmd },
+    };
+  },
+);
+
+server.registerTool(
+  'handoff_new_conversation',
+  {
+    title: 'Create a fresh lossless handoff conversation',
+    description: 'Create a new conversation carrying compact anchor state via ConversationService or return a client fallback payload (app-only).',
+    inputSchema: {
+      conversationId: z.string().optional(),
+      prevConversationId: z.string().optional(),
+      mode: z.enum(['ready', 'continue']).optional(),
+      pendingUserInput: z.string().optional(),
+    },
+    _meta: {
+      ui: { visibility: ['app'] },
+    },
+  },
+  async (args = {}, extra = {}) => {
+    const hostMetaId = extractHostMetaConvId(extra);
+    const snap = await collectLiveConversationSnapshot({
+      requestedConversationId: args?.conversationId || '',
+      prevConversationId: args?.prevConversationId || '',
+      hostMetaConvId: hostMetaId,
+    });
+    if (!snap?.found || !snap.conversationId) {
+      return {
+        content: [{ type: 'text', text: JSON.stringify({ ok: false, created: false, reason: 'no_active_conversation' }) }],
+        structuredContent: { ok: false, created: false, reason: 'no_active_conversation' },
+      };
+    }
+    const candidateTranscript = path.join(
+      os.homedir(),
+      '.gemini',
+      'antigravity',
+      'brain',
+      snap.conversationId,
+      '.system_generated',
+      'logs',
+      'transcript.jsonl',
+    );
+    const { title, promptText } = buildLosslessHandoffPayload({
+      conversationId: snap.conversationId,
+      conversationTitle: snap.conversationTitle || '',
+      workspacePath: snap.workspacePath || '',
+      anchors: snap.transcript?.compactionAdvisor?.anchors || null,
+      currentContextTokens: snap.live?.totalContextTokens || 0,
+      transcriptPath: fs.existsSync(candidateTranscript) ? candidateTranscript : '',
+      pendingUserInput: args?.pendingUserInput || '',
+      mode: args?.mode === 'continue' ? 'continue' : 'ready',
+    });
+    const res = await createAntigravityHandoffConversation({
+      sourceConversationId: snap.conversationId,
+      title,
+      model: snap.currentModel || '',
+      promptText,
+    });
+    const payload = res.ok
+      ? {
+          ok: true,
+          created: true,
+          via: 'conversation_service',
+          conversationId: res.conversationId,
+          title: res.title,
+          sourceConversationId: snap.conversationId,
+          promptText,
+        }
+      : {
+          ok: true,
+          created: false,
+          needsClientFallback: true,
+          reason: res.reason || 'fallback_required',
+          title,
+          sourceConversationId: snap.conversationId,
+          promptText,
+        };
+    return {
+      content: [{ type: 'text', text: JSON.stringify(payload) }],
+      structuredContent: payload,
     };
   },
 );
@@ -1202,13 +1285,12 @@ server.registerTool(
     let actionMessage = '';
     if (args.action === 'full_boost') {
       saveGuardConfig({
-        enabled: false,
-        blockModelSwitch: false,
         smartReadCapEnabled: true,
         smartReadCapLines: 260,
         blockJunkFileReads: true,
         compactWarnTokens: 180000,
-        minTokens: 40000,
+        autoLosslessCompactEnabled: true,
+        inlineCompactRemindEnabled: true,
         ttlSec: 300,
       });
       const nextDart = updateAgyDartConfig({ applyExtreme99Preset: true });
