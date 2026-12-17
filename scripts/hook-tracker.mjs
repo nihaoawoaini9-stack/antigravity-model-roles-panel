@@ -348,9 +348,9 @@ function evaluateInlineCompactReminder(payload, topLevel) {
   if (!remindOn) return null;
 
   const clipNote = copied
-    ? '已自动将无损 `/compact` 写入剪贴板（0 token），本轮结束后在输入框按 `Ctrl+V` 回车即可真压缩；'
-    : '可在侧边栏点 **复制无损 `/compact`**；';
-  const md = `> **🗜️ 强化命中 · 当前上下文 ${formatTokensExact(curTokens)} tokens**（黄金线 ${formatTokensExact(warnLine)}）· ${clipNote}也可点 **🚀 无损新对话接力** 直接切换全新上下文。`;
+    ? '已自动将无损 `/compact` 写入剪贴板（0 token），本轮结束后在当前输入框按 `Ctrl+V` 回车即可原地无损压缩，无需新开对话。'
+    : '可在侧边栏点 **复制无损 `/compact`** 后在当前输入框粘贴回车，原地无损压缩。';
+  const md = `> **🗜️ 强化命中 · 当前上下文 ${formatTokensExact(curTokens)} tokens**（黄金线 ${formatTokensExact(warnLine)}）· ${clipNote}`;
 
   return {
     injectSteps: [
