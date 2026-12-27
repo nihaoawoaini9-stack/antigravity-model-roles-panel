@@ -26,6 +26,7 @@ import {
   readConversationNativeSummary,
   readGuardConfig,
   readGuardStats,
+  readSubagentModelDetails,
   resolveCompactTranscriptPath,
   restoreArchivedSkills,
   saveGuardConfig,
@@ -34,6 +35,13 @@ import {
   syncAgyDartSqliteMeta,
   updateAgyDartConfig,
 } from '../scripts/cache-guard-lib.mjs';
+import {
+  getWorkflowSnapshot,
+  loadAutoIterateState,
+  setAutoIterateState,
+  setConversationWorkflowState,
+  setDefaultWorkflowEnabled,
+} from '../scripts/workflow-rules-lib.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const pluginRoot = path.resolve(__dirname, '..');
@@ -186,6 +194,124 @@ function loadConversationEntry(convId) {
   return null;
 }
 
+const ITER_AGENT_NAMES = new Set([
+  'iter-fortifier',
+  'iter-innovator',
+  'iter-systems-analyst',
+  'iter-refactorer',
+]);
+
+const ITER_SLOTS = [
+  { key: 'sub1', badge: '子1', title: '暴力强化', agentName: 'iter-fortifier', roleRe: /子1|fortifier/i },
+  { key: 'sub2', badge: '子2', title: '创新机制', agentName: 'iter-innovator', roleRe: /子2|innovator/i },
+  { key: 'sub3', badge: '子3', title: '系统学分析', agentName: 'iter-systems-analyst', roleRe: /子3|systems-analyst/i },
+  { key: 'sub4', badge: '子4', title: '拆解重构', agentName: 'iter-refactorer', roleRe: /子4|refactorer/i },
+];
+
+function readAutoIterateStatus(conversationId = '', workspacePath = '', childSubagents = null, currentModel = '') {
+  const cid = String(conversationId || '').trim();
+  const ws = String(workspacePath || '').trim();
+  const aiState = loadAutoIterateState(cid || 'default');
+  let hasHistory = false;
+  let completedRounds = 0;
+  let hasStopFile = false;
+  if (ws) {
+    try {
+      const histPath = path.join(ws, '.auto-iterate', 'history.md');
+      if (fs.existsSync(histPath)) {
+        hasHistory = true;
+        const raw = fs.readFileSync(histPath, 'utf8').slice(0, 65536);
+        const matches = raw.match(/^###\s+第\s*\d+\s*轮迭代结果/gm);
+        completedRounds = matches ? matches.length : 0;
+      }
+      hasStopFile = fs.existsSync(path.join(ws, '.auto-iterate', 'STOP'));
+    } catch {
+      // ignore
+    }
+  }
+
+  const rawSubs = cid ? readSubagentModelDetails(cid) : [];
+  const allSubagents = rawSubs.map((d) => ({
+    id: d.id,
+    agentName: d.agentName,
+    roleTitle: d.roleTitle,
+    stepCount: d.stepCount,
+    isRunning: d.isRunning,
+    model: d.model,
+    modelDisplay: d.model ? formatModelName(d.model) : '未记录模型',
+    totalTokens: d.totalTokens,
+    timeLabel: d.timeLabel,
+  }));
+
+  const runningIterAgents = [];
+  const byAgent = Array.isArray(childSubagents?.byAgent) ? childSubagents.byAgent : [];
+  for (const a of byAgent) {
+    const nm = String(a?.agentName || '').toLowerCase();
+    if (ITER_AGENT_NAMES.has(nm) && Number(a?.running || 0) > 0) {
+      runningIterAgents.push(nm);
+    }
+  }
+  for (const sub of allSubagents) {
+    if (!sub.isRunning) continue;
+    const hitSlot = ITER_SLOTS.find(
+      (sl) => sub.agentName.toLowerCase() === sl.agentName || sl.roleRe.test(sub.roleTitle || ''),
+    );
+    if (hitSlot && !runningIterAgents.includes(hitSlot.badge)) {
+      runningIterAgents.push(hitSlot.badge);
+    }
+  }
+
+  const inheritLabel = currentModel ? `继承 · ${formatModelName(currentModel)}` : '继承主模型';
+  const slots = ITER_SLOTS.map((sl) => {
+    const matched = allSubagents.find(
+      (s) => s.agentName.toLowerCase() === sl.agentName || sl.roleRe.test(s.roleTitle || ''),
+    );
+    if (matched) {
+      return {
+        key: sl.key,
+        badge: sl.badge,
+        title: sl.title,
+        agentName: sl.agentName,
+        status: matched.isRunning ? 'running' : 'done',
+        stepCount: matched.stepCount,
+        shortId: matched.id,
+        model: matched.model,
+        modelDisplay: matched.model ? matched.modelDisplay : inheritLabel,
+        measured: Boolean(matched.model),
+      };
+    }
+    return {
+      key: sl.key,
+      badge: sl.badge,
+      title: sl.title,
+      agentName: sl.agentName,
+      status: 'idle',
+      stepCount: 0,
+      shortId: '',
+      model: '',
+      modelDisplay: inheritLabel,
+      measured: false,
+    };
+  });
+
+  const enabled = aiState.enabled !== false && !hasStopFile;
+  const stopRequested = Boolean(aiState.stopRequested || hasStopFile || !enabled);
+
+  return {
+    conversationId: cid || 'default',
+    enabled,
+    runningIntent: Boolean(aiState.runningIntent && enabled && !stopRequested),
+    stopRequested,
+    rounds: Number(aiState.rounds) || 2,
+    workspacePath: ws,
+    hasHistory,
+    completedRounds,
+    runningIterAgents,
+    slots,
+    allSubagents,
+  };
+}
+
 async function collectLiveConversationSnapshot(options = {}) {
   const {
     requestedConversationId = '',
@@ -219,16 +345,12 @@ async function collectLiveConversationSnapshot(options = {}) {
 
     const promptCid = String(hookState?.lastUserPromptConvId || '');
     const promptTs = Number(hookState?.lastUserPromptTs) || 0;
-    const hasNewerUserPrompt =
+    // Only let a brand-new user prompt override the currently viewed tab within a tight 12s window
+    const hasFreshUserPrompt =
       Boolean(promptCid) &&
       promptTs > viewedMs + 500 &&
-      promptTs >= nativeSignalMs &&
-      now - promptTs < 60 * 1000 &&
+      now - promptTs < 12 * 1000 &&
       isTopLevelConversation(promptCid);
-
-    const hasNewerNativeChat = Boolean(
-      newestNative?.conversationId && nativeSignalMs > viewedMs + 500,
-    );
 
     const topNewest = findNewestTopLevelTranscript();
     let hasBrandNewUnviewedChat = false;
@@ -239,18 +361,18 @@ async function collectLiveConversationSnapshot(options = {}) {
       }
     }
 
-    if (hasNewerUserPrompt) {
+    // Priority: host-bound owning conversation > fresh user submit (<12s) > currently viewed tab > brand-new unviewed chat > fallbacks
+    // Background running conversations (newestNative / hookState.conversationId) must NEVER hijack the user's viewed tab!
+    if (hostMetaConvId && isTopLevelConversation(hostMetaConvId)) {
+      targetId = hostMetaConvId;
+    } else if (hasFreshUserPrompt) {
       targetId = promptCid;
-    } else if (hasNewerNativeChat && newestNative) {
-      targetId = newestNative.conversationId;
-    } else if (hasBrandNewUnviewedChat && topNewest) {
-      targetId = topNewest.conversationId;
     } else if (viewed?.conversationId) {
       targetId = viewed.conversationId;
+    } else if (hasBrandNewUnviewedChat && topNewest) {
+      targetId = topNewest.conversationId;
     } else if (newestNative?.conversationId) {
       targetId = newestNative.conversationId;
-    } else if (hostMetaConvId && isTopLevelConversation(hostMetaConvId)) {
-      targetId = hostMetaConvId;
     } else if (hookState?.conversationId && isTopLevelConversation(hookState.conversationId)) {
       targetId = hookState.conversationId;
     } else if (topNewest) {
@@ -400,6 +522,8 @@ async function collectLiveConversationSnapshot(options = {}) {
       },
       guard,
       dart: dartPayload,
+      workflow: getWorkflowSnapshot('', guard),
+      autoIterate: readAutoIterateStatus('', '', null, ''),
       checkedAt: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
     };
   }
@@ -918,13 +1042,20 @@ async function collectLiveConversationSnapshot(options = {}) {
     },
     guard,
     dart: dartPayload,
+    workflow: getWorkflowSnapshot(chosen.conversationId, guard),
+    autoIterate: readAutoIterateStatus(
+      chosen.conversationId,
+      native.workspacePath || '',
+      native.childSubagents,
+      currentModel || '',
+    ),
     checkedAt: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
   };
 }
 
 const server = new McpServer({
   name: 'model-roles-panel',
-  version: '2.6.0',
+  version: '2.8.0',
 });
 
 server.registerResource(
@@ -1232,6 +1363,182 @@ server.registerTool(
     return {
       content: [{ type: 'text', text: JSON.stringify({ ok: true, actionMessage }) }],
       structuredContent: { ...data, actionMessage },
+    };
+  },
+);
+
+server.registerTool(
+  'toggle_conversation_workflow',
+  {
+    title: '切换当前对话七步工程规范开关',
+    description: 'Enable or disable the 7-step engineering discipline for the current conversation (app-only).',
+    inputSchema: {
+      conversationId: z.string().optional(),
+      prevConversationId: z.string().optional(),
+      enabled: z.boolean(),
+    },
+    _meta: {
+      ui: { visibility: ['app'] },
+    },
+  },
+  async (args = {}, extra = {}) => {
+    const hostMetaId = extractHostMetaConvId(extra);
+    const snapBefore = await collectLiveConversationSnapshot({
+      requestedConversationId: args?.conversationId || '',
+      prevConversationId: args?.prevConversationId || '',
+      hostMetaConvId: hostMetaId,
+    });
+    const targetCid = args?.conversationId || snapBefore?.conversationId || hostMetaId || 'default';
+    const enabled = Boolean(args?.enabled);
+    setConversationWorkflowState(targetCid, {
+      enabled,
+      ...(enabled ? { stage: 'plan_gate', planPresented: false, deliveryCompleted: false } : {}),
+    });
+    const data = await collectLiveConversationSnapshot({
+      requestedConversationId: targetCid,
+      prevConversationId: args?.prevConversationId || targetCid,
+      hostMetaConvId: hostMetaId,
+    });
+    const workflow = getWorkflowSnapshot(targetCid, data.guard);
+    const actionMessage = enabled
+      ? '本对话已开启七步工程规范（进入阶段 1–3 规划锁，先理解提问给方案再写码）'
+      : '本对话已关闭七步工程规范';
+    return {
+      content: [{ type: 'text', text: JSON.stringify({ ok: true, conversationId: targetCid, enabled }) }],
+      structuredContent: { ...data, workflow, actionMessage },
+    };
+  },
+);
+
+server.registerTool(
+  'set_conversation_workflow_stage',
+  {
+    title: '切换七步规范阶段（1-3 规划锁 / 4-7 执行交付）',
+    description: 'Switch the 7-step engineering workflow stage for a conversation (app-only).',
+    inputSchema: {
+      conversationId: z.string().optional(),
+      prevConversationId: z.string().optional(),
+      stage: z.enum(['plan_gate', 'execute']),
+    },
+    _meta: {
+      ui: { visibility: ['app'] },
+    },
+  },
+  async (args = {}, extra = {}) => {
+    const hostMetaId = extractHostMetaConvId(extra);
+    const snapBefore = await collectLiveConversationSnapshot({
+      requestedConversationId: args?.conversationId || '',
+      prevConversationId: args?.prevConversationId || '',
+      hostMetaConvId: hostMetaId,
+    });
+    const targetCid = args?.conversationId || snapBefore?.conversationId || hostMetaId || 'default';
+    const stage = args?.stage === 'execute' ? 'execute' : 'plan_gate';
+    setConversationWorkflowState(targetCid, {
+      enabled: true,
+      stage,
+      ...(stage === 'plan_gate' ? { planPresented: false, deliveryCompleted: false } : {}),
+    });
+    const data = await collectLiveConversationSnapshot({
+      requestedConversationId: targetCid,
+      prevConversationId: args?.prevConversationId || targetCid,
+      hostMetaConvId: hostMetaId,
+    });
+    const workflow = getWorkflowSnapshot(targetCid, data.guard);
+    const actionMessage =
+      stage === 'plan_gate'
+        ? '已切换至阶段 1–3 规划锁（禁写盘）'
+        : '已解锁至阶段 4–7 执行、安全与交付';
+    return {
+      content: [{ type: 'text', text: JSON.stringify({ ok: true, conversationId: targetCid, stage }) }],
+      structuredContent: { ...data, workflow, actionMessage },
+    };
+  },
+);
+
+server.registerTool(
+  'toggle_default_workflow',
+  {
+    title: '切换新对话默认七步规范',
+    description: 'Toggle whether new conversations enable the 7-step workflow by default (app-only).',
+    inputSchema: {
+      conversationId: z.string().optional(),
+      prevConversationId: z.string().optional(),
+      enabled: z.boolean(),
+    },
+    _meta: {
+      ui: { visibility: ['app'] },
+    },
+  },
+  async (args = {}, extra = {}) => {
+    const hostMetaId = extractHostMetaConvId(extra);
+    const enabled = Boolean(args?.enabled);
+    setDefaultWorkflowEnabled(enabled);
+    const data = await collectLiveConversationSnapshot({
+      requestedConversationId: args?.conversationId || '',
+      prevConversationId: args?.prevConversationId || '',
+      hostMetaConvId: hostMetaId,
+    });
+    const actionMessage = enabled ? '新建对话将默认开启七步工程规范' : '新建对话默认关闭（按按钮按需开启）';
+    return {
+      content: [{ type: 'text', text: JSON.stringify({ ok: true, defaultWorkflowEnabled: enabled }) }],
+      structuredContent: { ...data, actionMessage },
+    };
+  },
+);
+
+server.registerTool(
+  'toggle_auto_iterate',
+  {
+    title: '开启或关闭当前对话的自主迭代',
+    description: 'Enable, start, or stop/close autonomous iteration for a conversation (app-only).',
+    inputSchema: {
+      conversationId: z.string().optional(),
+      prevConversationId: z.string().optional(),
+      enabled: z.boolean(),
+      runningIntent: z.boolean().optional(),
+      rounds: z.number().int().min(1).max(10).optional(),
+    },
+    _meta: {
+      ui: { visibility: ['app'] },
+    },
+  },
+  async (args = {}, extra = {}) => {
+    const hostMetaId = extractHostMetaConvId(extra);
+    const snapBefore = await collectLiveConversationSnapshot({
+      requestedConversationId: args?.conversationId || '',
+      prevConversationId: args?.prevConversationId || '',
+      hostMetaConvId: hostMetaId,
+    });
+    const targetCid = args?.conversationId || snapBefore?.conversationId || hostMetaId || 'default';
+    const wsPath = snapBefore?.workspacePath || '';
+    const enabled = Boolean(args?.enabled);
+    const patch = {
+      enabled,
+      stopRequested: !enabled,
+      ...(args?.runningIntent !== undefined ? { runningIntent: Boolean(args.runningIntent) } : {}),
+      ...(args?.rounds !== undefined ? { rounds: Number(args.rounds) } : {}),
+    };
+    setAutoIterateState(targetCid, patch, wsPath);
+
+    const data = await collectLiveConversationSnapshot({
+      requestedConversationId: targetCid,
+      prevConversationId: args?.prevConversationId || targetCid,
+      hostMetaConvId: hostMetaId,
+    });
+    const autoIterate = readAutoIterateStatus(
+      targetCid,
+      data.workspacePath || wsPath,
+      data.childSubagents,
+      data.currentModel || '',
+    );
+    const actionMessage = enabled
+      ? patch.runningIntent
+        ? `已开启并启动本对话自主迭代（${autoIterate.rounds} 轮）`
+        : '本对话自主迭代已开启'
+      : '已关闭并停止本对话自主迭代（已阻断后续派生子代理）';
+    return {
+      content: [{ type: 'text', text: JSON.stringify({ ok: true, conversationId: targetCid, enabled }) }],
+      structuredContent: { ...data, autoIterate, actionMessage },
     };
   },
 );

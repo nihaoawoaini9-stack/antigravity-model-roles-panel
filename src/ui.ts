@@ -407,6 +407,64 @@ interface DbTelemetry {
   };
 }
 
+interface WorkflowRuleItem {
+  step: number;
+  id: string;
+  phase: 'plan_gate' | 'execute';
+  title: string;
+  prompt: string;
+}
+
+interface WorkflowSnapshot {
+  conversationId: string;
+  enabled: boolean;
+  explicitToggle: boolean | null;
+  stage: 'plan_gate' | 'execute';
+  planPresented: boolean;
+  deliveryCompleted: boolean;
+  defaultEnabled: boolean;
+  rules: WorkflowRuleItem[];
+}
+
+interface AutoIterateSlot {
+  key: string;
+  badge: string;
+  title: string;
+  agentName: string;
+  status: 'running' | 'done' | 'idle';
+  stepCount: number;
+  shortId: string;
+  model: string;
+  modelDisplay: string;
+  measured: boolean;
+}
+
+interface SubagentModelRow {
+  id: string;
+  agentName: string;
+  roleTitle: string;
+  stepCount: number;
+  isRunning: boolean;
+  model: string;
+  modelDisplay: string;
+  totalTokens: number;
+  timeLabel: string;
+}
+
+interface AutoIterateStatus {
+  conversationId: string;
+  enabled: boolean;
+  runningIntent: boolean;
+  stopRequested: boolean;
+  rounds: number;
+  workspacePath: string;
+  hasHistory: boolean;
+  completedRounds: number;
+  runningIterAgents: string[];
+  slots: AutoIterateSlot[];
+  allSubagents: SubagentModelRow[];
+}
+
 interface LiveSnapshot {
   found: boolean;
   isRunning: boolean;
@@ -431,6 +489,8 @@ interface LiveSnapshot {
   wasteBlocked?: WasteBlockedTelemetry | null;
   transcript: TranscriptTelemetry | null;
   dbTelemetry: DbTelemetry | null;
+  workflow?: WorkflowSnapshot;
+  autoIterate?: AutoIterateStatus;
   live: {
     hasData: boolean;
     warmthState: 'warm' | 'expiring' | 'cold' | 'idle';
@@ -453,6 +513,7 @@ interface LiveSnapshot {
     autoCopyCompactOnBlock?: boolean;
     compactWarnTokens?: number;
     autoLosslessCompactEnabled?: boolean;
+    defaultWorkflowEnabled?: boolean;
     inlineCompactRemindEnabled?: boolean;
     smartReadCapEnabled?: boolean;
     smartReadCapLines?: number;
@@ -491,7 +552,7 @@ interface LiveSnapshot {
   actionMessage?: string;
 }
 
-const app = new App({ name: '强化命中', version: '2.6.0' }, {});
+const app = new App({ name: '强化命中', version: '2.8.0' }, {});
 const rootEl = document.getElementById('root')!;
 
 function getUrlConversationId(): string | null {
@@ -511,6 +572,8 @@ let baseIdleSec = 0;
 let baseEffectiveTtlSec = 300;
 let savingGuard = false;
 let keepaliveCooldownUntil = 0;
+let autoIterateRounds = 2;
+let autoIterateCooldownUntil = 0;
 let canSendHostMessage = false;
 let autoCompactInFlight = false;
 let autoCompactStatusNote = '';
@@ -994,9 +1057,195 @@ function renderLivePureTokenCounters(data: LiveSnapshot): string {
   `;
 }
 
+function pickTopModels<T>(
+  items: T[],
+  isCurrentFn: (item: T) => boolean,
+  scoreFn: (item: T) => number,
+  maxItems = 2,
+): T[] {
+  if (!Array.isArray(items) || items.length <= maxItems) return items || [];
+  const ranked = [...items].sort((a, b) => {
+    const ca = isCurrentFn(a) ? 1 : 0;
+    const cb = isCurrentFn(b) ? 1 : 0;
+    if (cb !== ca) return cb - ca;
+    return scoreFn(b) - scoreFn(a);
+  });
+  return ranked.slice(0, maxItems);
+}
+
+function renderSevenStepWorkflowSection(data: LiveSnapshot): string {
+  const wf = data.workflow;
+  if (!wf) return '';
+  const on = Boolean(wf.enabled);
+  const isLocked = wf.stage !== 'execute';
+  const rules = Array.isArray(wf.rules) ? wf.rules : [];
+
+  // Keep all 1–7 steps unified together in one cohesive list (no split 1–3 vs 4–7 panels)
+  const rulesHtml = on
+    ? `<div class="wf-list">
+        ${rules
+          .map(
+            (r) => `
+              <div class="wf-row wf-unified">
+                <span class="wf-num">${esc(r.step)}</span>
+                <span class="wf-txt"><b>${esc(r.title)}</b> · ${esc(r.prompt)}</span>
+              </div>`,
+          )
+          .join('')}
+      </div>`
+    : '';
+
+  const quickActionBtn = on
+    ? isLocked
+      ? `<button id="wf-quick-stage-btn" class="wf-quick-btn unlock" type="button" ${savingGuard ? 'disabled' : ''}>直接放行写盘</button>`
+      : `<button id="wf-quick-stage-btn" class="wf-quick-btn relock" type="button" ${savingGuard ? 'disabled' : ''}>重新锁定规划</button>`
+    : '';
+
+  return `
+    <section class="panel wf-card ${on ? 'wf-on' : 'wf-off'}">
+      <div class="wf-head">
+        <div class="wf-title-wrap">
+          <span class="sec-title">七步工程规范（1–7）</span>
+          <span class="state-chip ${on ? (isLocked ? 'is-warn' : 'is-warm') : 'is-idle'}">
+            ${on ? (isLocked ? '等待选方案' : '已放行执行') : '本对话未启用'}
+          </span>
+        </div>
+        <div class="wf-actions">
+          ${quickActionBtn}
+          <button
+            id="wf-main-toggle-btn"
+            class="wf-toggle ${on ? 'is-on' : 'is-off'}"
+            type="button"
+            role="switch"
+            aria-checked="${on ? 'true' : 'false'}"
+            ${savingGuard ? 'disabled' : ''}
+          >
+            <span class="wf-track"><span class="wf-thumb"></span></span>
+            <span>${on ? '已开启' : '已关闭'}</span>
+          </button>
+        </div>
+      </div>
+      ${rulesHtml}
+      <div class="wf-foot">
+        <label class="wf-default-chk">
+          <input id="wf-default-chk" type="checkbox" ${wf.defaultEnabled ? 'checked' : ''} ${savingGuard ? 'disabled' : ''} />
+          <span>新对话默认开启</span>
+        </label>
+        <span class="mono-dim">${on ? '1–7 全套生效 · 本对话独立' : '仅控制本对话'}</span>
+      </div>
+    </section>
+  `;
+}
+
+function renderAutoIterateLaunchBar(data: LiveSnapshot): string {
+  const onCooldown = Date.now() < autoIterateCooldownUntil;
+  const ai = data.autoIterate;
+  const enabled = ai ? ai.enabled !== false : true;
+  const isActive = Boolean(ai && (ai.runningIntent || (ai.runningIterAgents || []).length > 0));
+  const runningList = ai?.runningIterAgents || [];
+  const roundsLogged = Number(ai?.completedRounds || 0);
+  const slots = Array.isArray(ai?.slots) ? ai.slots : [];
+
+  const statusChip = !enabled
+    ? `<span class="state-chip is-idle">已关闭</span>`
+    : runningList.length > 0
+    ? `<span class="state-chip is-warm">运行中 · ${esc(runningList.join(', '))}</span>`
+    : isActive
+    ? `<span class="state-chip is-warm">已启动</span>`
+    : roundsLogged > 0
+    ? `<span class="state-chip is-warm">已迭代 ${esc(roundsLogged)} 轮</span>`
+    : `<span class="state-chip is-idle">主→子1→子2→子3→子4→主</span>`;
+
+  const roundsBtns = [1, 2, 3]
+    .map(
+      (n) =>
+        `<button type="button" class="seg-btn ${autoIterateRounds === n ? 'seg-on' : ''}" data-iter-rounds="${n}" ${onCooldown || savingGuard ? 'disabled' : ''}>${n}轮</button>`,
+    )
+    .join('');
+
+  const slotsHtml =
+    enabled && slots.length > 0
+      ? `<div class="ai-slot-list">
+          ${slots
+            .map((sl) => {
+              const stCls = sl.status === 'running' ? 'slot-run' : sl.status === 'done' ? 'slot-done' : 'slot-idle';
+              const stLabel =
+                sl.status === 'running'
+                  ? `运行中 · ${sl.stepCount}步`
+                  : sl.status === 'done'
+                  ? `${sl.stepCount}步`
+                  : '待命';
+              return `
+                <div class="ai-slot-row ${stCls}">
+                  <span class="ai-slot-badge">${esc(sl.badge)}</span>
+                  <span class="ai-slot-name">${esc(sl.title)}</span>
+                  <span class="ai-slot-state">${esc(stLabel)}</span>
+                  <span class="ai-slot-model ${sl.measured ? 'is-real' : ''}" title="${esc(sl.model || sl.modelDisplay)}">${esc(sl.modelDisplay)}</span>
+                </div>`;
+            })
+            .join('')}
+        </div>`
+      : '';
+
+  return `
+    <section class="panel ai-bar ${enabled ? 'ai-on' : 'ai-off'}">
+      <div class="ai-head">
+        <div class="ai-title-wrap">
+          <span class="sec-title">自主迭代</span>
+          ${statusChip}
+        </div>
+        <div class="ai-controls">
+          ${
+            enabled && isActive
+              ? `<button id="ai-stop-now-btn" class="ai-stop-btn" type="button" ${savingGuard ? 'disabled' : ''}>停止迭代</button>`
+              : ''
+          }
+          <button
+            id="ai-main-toggle-btn"
+            class="wf-toggle ${enabled ? 'is-on' : 'is-off'}"
+            type="button"
+            role="switch"
+            aria-checked="${enabled ? 'true' : 'false'}"
+            ${savingGuard ? 'disabled' : ''}
+          >
+            <span class="wf-track"><span class="wf-thumb"></span></span>
+            <span>${enabled ? '已开启' : '已关闭'}</span>
+          </button>
+        </div>
+      </div>
+      ${
+        enabled
+          ? `
+      <div class="ai-launch-row">
+        <div class="ai-rounds" role="group" aria-label="迭代轮数">${roundsBtns}</div>
+        <button
+          id="auto-iterate-start-btn"
+          class="ai-start-btn"
+          type="button"
+          ${savingGuard || onCooldown ? 'disabled' : ''}
+          title="按主→子1(暴力强化)→子2(创新机制)→子3(系统学分析)→子4(全局重构)→主循环执行"
+        >
+          ${onCooldown ? '已启动' : canSendHostMessage ? '启动迭代' : '复制启动词'}
+        </button>
+      </div>
+      ${slotsHtml}
+      `
+          : `<div class="ai-closed-note">本对话自主迭代已关闭，已拦截继续派生子1–子4</div>`
+      }
+    </section>
+  `;
+}
+
 function renderPerModelTokenBreakdownSection(data: LiveSnapshot): string {
   const list = data.modelsBreakdown || [];
   if (!data.found || list.length === 0) return '';
+  const visibleList = pickTopModels(
+    list,
+    (m) => Boolean(m.isCurrent),
+    (m) => m.totalAllTokens,
+    2,
+  );
+  const hiddenCount = Math.max(0, list.length - visibleList.length);
   const sumAll = list.reduce((a, m) => a + m.totalAllTokens, 0);
   const sumNet = list.reduce((a, m) => a + m.netNewTokens, 0);
 
@@ -1004,13 +1253,13 @@ function renderPerModelTokenBreakdownSection(data: LiveSnapshot): string {
     <section class="panel">
       <div class="sec-head">
         <div class="sec-title-group">
-          <span class="sec-title">🤖 各模型精确 Token 消耗</span>
-          <span class="state-chip is-warm">${esc(list.length)} 模型 · 1:1</span>
+          <span class="sec-title">🤖 主力模型 Token</span>
+          <span class="state-chip is-warm">${esc(visibleList.length)} 模型${hiddenCount > 0 ? ` (+${hiddenCount})` : ''}</span>
         </div>
         <span class="mono-dim">合计 ${esc(fmtInt(sumAll))}（净新 ${esc(fmtInt(sumNet))}）</span>
       </div>
       <div class="mb-list">
-        ${list
+        ${visibleList
           .map((m) => {
             const stepText =
               m.subagentSteps > 0
@@ -1405,23 +1654,31 @@ function renderModelsAndSubagentsSection(data: LiveSnapshot): string {
     : '尚无模型调用';
 
   const models = data.modelsUsed || [];
+  const topModels = pickTopModels(
+    models,
+    (m) => m.model === data.currentModel,
+    (m) => m.calls,
+    2,
+  );
+  const extraModels = Math.max(0, models.length - topModels.length);
   const sub = data.childSubagents;
   const modelBreakdownText =
     models.length === 0
       ? '本对话尚无模型调用记录'
       : models.length === 1
-      ? `全程固定单模型 · 0 次切模型 (${models[0].calls} 步)`
-      : `实测使用 ${models.length} 个模型 · 切换 ${data.modelSwitchCount} 次`;
+      ? `单模型 (${models[0].calls} 步)`
+      : `主力 ${topModels.length}/${models.length} 模型 · 切换 ${data.modelSwitchCount} 次`;
 
   const modelsChipsHtml =
-    models.length > 0
+    topModels.length > 0
       ? `<div class="mini-tag-row">
-          ${models
+          ${topModels
             .map(
               (m) =>
                 `<span class="lp ${m.model === data.currentModel ? 'lp-ok' : ''}" title="${esc(m.model)}: 调用 ${m.calls} 次 | 缓存读 ${fmtInt(m.cachedTokens)} | 新增输入 ${fmtInt(m.uncachedInputTokens)} | 输出 ${fmtInt(m.outputTokens)}">${esc(m.modelDisplay)} ×${esc(m.calls)}</span>`,
             )
             .join('')}
+          ${extraModels > 0 ? `<span class="lp">+${extraModels}</span>` : ''}
         </div>`
       : '';
 
@@ -1436,6 +1693,24 @@ function renderModelsAndSubagentsSection(data: LiveSnapshot): string {
           .map((a) => `${a.agentName}×${a.count}(${a.steps}步${a.running > 0 ? ',运行中' : ''})`)
           .join(' · ')
       : '本对话全程主代理直跑，未派生任何子代理';
+
+  const allSubs = data.autoIterate?.allSubagents || [];
+  const subModelsHtml =
+    allSubs.length > 0
+      ? `<div class="sub-model-list">
+          ${allSubs
+            .map((s) => {
+              const titleText = s.roleTitle ? `${s.agentName} · ${s.roleTitle.slice(0, 18)}` : `${s.agentName} #${s.id}`;
+              return `
+                <div class="sub-model-row ${s.isRunning ? 'is-running' : ''}">
+                  <span class="sub-m-name" title="${esc(s.roleTitle || s.agentName)}">${esc(titleText)}</span>
+                  <span class="sub-m-meta">${s.isRunning ? '🟢 ' : ''}${esc(s.stepCount)}步</span>
+                  <span class="sub-m-pill" title="${esc(s.model || '')}">${esc(s.modelDisplay)}</span>
+                </div>`;
+            })
+            .join('')}
+        </div>`
+      : '';
 
   return `
     <div class="cards">
@@ -1460,6 +1735,7 @@ function renderModelsAndSubagentsSection(data: LiveSnapshot): string {
         <div class="model-name" style="font-size:13px">${esc(subTitle)}</div>
         <div class="model-raw">${esc(subDetail)}</div>
         ${modelsChipsHtml}
+        ${subModelsHtml}
       </section>
     </div>
   `;
@@ -2139,6 +2415,17 @@ function computeRenderSignature(data: LiveSnapshot): string {
     data.guard.minTokens,
     data.guard.smartReadCapEnabled,
     data.guard.blockJunkFileReads !== false,
+    Boolean(data.workflow?.enabled),
+    data.workflow?.stage || 'plan_gate',
+    Boolean(data.workflow?.defaultEnabled),
+    autoIterateRounds,
+    Date.now() < autoIterateCooldownUntil,
+    data.autoIterate?.enabled !== false,
+    Boolean(data.autoIterate?.runningIntent),
+    Boolean(data.autoIterate?.stopRequested),
+    data.autoIterate?.completedRounds || 0,
+    (data.autoIterate?.runningIterAgents || []).join(','),
+    (data.autoIterate?.allSubagents || []).map((s) => `${s.id}:${s.model}:${s.stepCount}:${s.isRunning}`).join('|'),
     savingGuard,
     kaOnCooldown,
     toastMsg,
@@ -2264,6 +2551,10 @@ function render(data: LiveSnapshot, forceDom = false, updateTimerAnchor = false)
       </header>
 
       ${renderActiveConversationBanner(data)}
+
+      ${renderSevenStepWorkflowSection(data)}
+
+      ${renderAutoIterateLaunchBar(data)}
 
       ${renderLivePureTokenCounters(data)}
 
@@ -2430,6 +2721,107 @@ function render(data: LiveSnapshot, forceDom = false, updateTimerAnchor = false)
       if (action) void runSlimAction(action);
     });
   });
+
+  document.getElementById('wf-main-toggle-btn')?.addEventListener('click', () => {
+    if (!lastData?.workflow) return;
+    void runWorkflowTool('toggle_conversation_workflow', {
+      enabled: !lastData.workflow.enabled,
+    });
+  });
+
+  document.getElementById('wf-quick-stage-btn')?.addEventListener('click', () => {
+    if (!lastData?.workflow) return;
+    const nextStage = lastData.workflow.stage === 'execute' ? 'plan_gate' : 'execute';
+    void runWorkflowTool('set_conversation_workflow_stage', { stage: nextStage });
+  });
+
+  document.getElementById('wf-default-chk')?.addEventListener('change', (ev) => {
+    const checked = (ev.target as HTMLInputElement)?.checked;
+    void runWorkflowTool('toggle_default_workflow', { enabled: Boolean(checked) });
+  });
+
+  rootEl.querySelectorAll<HTMLButtonElement>('[data-iter-rounds]').forEach((el) => {
+    el.addEventListener('click', () => {
+      const n = Number(el.dataset.iterRounds);
+      if (n >= 1 && n <= 3 && n !== autoIterateRounds) {
+        autoIterateRounds = n;
+        if (lastData) render(lastData, true);
+      }
+    });
+  });
+
+  document.getElementById('ai-main-toggle-btn')?.addEventListener('click', () => {
+    const curEnabled = lastData?.autoIterate?.enabled !== false;
+    void runWorkflowTool('toggle_auto_iterate', { enabled: !curEnabled, runningIntent: false });
+  });
+
+  document.getElementById('ai-stop-now-btn')?.addEventListener('click', () => {
+    void runWorkflowTool('toggle_auto_iterate', { enabled: false, runningIntent: false });
+  });
+
+  document.getElementById('auto-iterate-start-btn')?.addEventListener('click', async () => {
+    if (Date.now() < autoIterateCooldownUntil) return;
+    const rounds = autoIterateRounds;
+    const wsHint = lastData?.workspacePath ? `（项目目录：${lastData.workspacePath}）` : '';
+    const promptText = `[强化命中 · 自主迭代] 请立即激活「强化命中」内置的 auto-iterate 技能${wsHint}，对当前项目执行 ${rounds} 轮「主 → 子1(暴力强化并验证) → 子2(增加创新机制并验证) → 子3(系统学全面分析·只读) → 子4(全局拆解暴力删改重构并验证) → 主(总结现状与灵活决策)」自主迭代闭环。`;
+    autoIterateCooldownUntil = Date.now() + 6000;
+    await runWorkflowTool('toggle_auto_iterate', { enabled: true, runningIntent: true, rounds });
+    try {
+      if (canSendHostMessage) {
+        await app.sendMessage({
+          role: 'user',
+          content: [{ type: 'text', text: promptText }],
+        });
+        setToast(`已启动 ${rounds} 轮自主迭代（随时可点右上角关闭/停止）`);
+      } else {
+        const res = await app.callServerTool({
+          name: 'copy_compact_command',
+          arguments: { text: promptText, rawText: true },
+        });
+        const ok = Boolean((res?.structuredContent as { copied?: boolean } | undefined)?.copied);
+        setToast(ok ? `已复制 ${rounds} 轮自主迭代启动词，直接粘贴发送即可` : '请切回对话侧边栏点击启动迭代');
+      }
+    } catch (err) {
+      console.error('auto-iterate launch failed:', err);
+      autoIterateCooldownUntil = 0;
+      setToast('启动失败，请重试');
+    }
+    if (lastData) render(lastData, true);
+  });
+}
+
+async function runWorkflowTool(toolName: string, extraArgs: Record<string, unknown>): Promise<void> {
+  if (savingGuard) return;
+  savingGuard = true;
+  stateMutationSeq += 1;
+  if (lastData) render(lastData, true);
+  try {
+    const res = await app.callServerTool({
+      name: toolName,
+      arguments: {
+        ...extraArgs,
+        ...(pinnedUrlConvId
+          ? { conversationId: pinnedUrlConvId }
+          : lastData?.conversationId
+          ? { conversationId: lastData.conversationId }
+          : {}),
+        prevConversationId: lastData?.conversationId || '',
+      },
+    });
+    if (res?.structuredContent) {
+      const sc = res.structuredContent as unknown as LiveSnapshot & { actionMessage?: string };
+      if (sc.actionMessage) {
+        toastMsg = sc.actionMessage;
+      }
+      render(sc, true, false);
+    }
+  } catch (err) {
+    toastMsg = `操作失败: ${err instanceof Error ? err.message : String(err)}`;
+    if (lastData) render(lastData, true);
+  } finally {
+    savingGuard = false;
+    if (lastData) render(lastData, true);
+  }
 }
 
 async function runSlimAction(action: string): Promise<void> {

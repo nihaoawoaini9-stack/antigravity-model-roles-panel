@@ -1266,6 +1266,269 @@ const html = `<!doctype html>
       color: var(--color-text-secondary, #9ca3af);
       text-align: center;
     }
+
+    /* Seven-Step Engineering Workflow Card */
+    .wf-card {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      transition: border-color 0.16s ease;
+    }
+    .wf-card.wf-on {
+      border-color: rgba(16, 185, 129, 0.42);
+    }
+    .wf-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .wf-title-wrap {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .wf-toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 5px 10px;
+      border-radius: 999px;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      background: var(--color-background-primary, #0b0d12);
+      color: var(--color-text-secondary, #a1a1aa);
+      font-size: 11px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .wf-toggle.is-on {
+      background: rgba(16, 185, 129, 0.16);
+      border-color: rgba(16, 185, 129, 0.52);
+      color: #6ee7b7;
+    }
+    .wf-toggle:disabled { opacity: 0.55; cursor: wait; }
+    .wf-track {
+      width: 28px;
+      height: 15px;
+      border-radius: 999px;
+      background: rgba(113, 113, 122, 0.45);
+      position: relative;
+      display: inline-block;
+      transition: background 0.16s ease;
+    }
+    .wf-toggle.is-on .wf-track { background: #10b981; }
+    .wf-thumb {
+      width: 11px;
+      height: 11px;
+      border-radius: 999px;
+      background: #ffffff;
+      position: absolute;
+      top: 2px;
+      left: 2px;
+      transition: transform 0.16s ease;
+    }
+    .wf-toggle.is-on .wf-thumb { transform: translateX(13px); }
+    .wf-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .wf-quick-btn {
+      padding: 4px 8px;
+      border-radius: 7px;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      background: var(--color-background-primary, #0b0d12);
+      color: var(--color-text-secondary, #a1a1aa);
+      font-size: 10.5px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .wf-quick-btn.unlock {
+      border-color: rgba(16, 185, 129, 0.48);
+      background: rgba(16, 185, 129, 0.14);
+      color: #6ee7b7;
+    }
+    .wf-quick-btn:disabled { opacity: 0.55; cursor: wait; }
+    .wf-list {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .wf-row {
+      display: flex;
+      align-items: flex-start;
+      gap: 7px;
+      padding: 5px 7px;
+      border-radius: 7px;
+      font-size: 11px;
+      line-height: 1.38;
+      background: rgba(16, 185, 129, 0.06);
+    }
+    .wf-num {
+      width: 18px;
+      height: 18px;
+      border-radius: 5px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 10px;
+      font-weight: 700;
+      flex-shrink: 0;
+      background: rgba(16, 185, 129, 0.18);
+      color: #6ee7b7;
+    }
+    .wf-txt { color: var(--color-text-secondary, #cbd5e1); }
+    .wf-txt b { color: var(--color-text-primary, #f4f4f5); }
+    .wf-foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 10.5px;
+      color: var(--color-text-secondary, #9ca3af);
+    }
+    .wf-default-chk {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      cursor: pointer;
+      user-select: none;
+    }
+
+    /* Auto-Iterate Compact Launch Bar & Per-Subagent Model View */
+    .ai-bar {
+      padding: 8px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+    .ai-bar.ai-off {
+      opacity: 0.78;
+    }
+    .ai-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .ai-title-wrap {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .ai-controls {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .ai-launch-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .ai-rounds {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+    }
+    .ai-start-btn {
+      padding: 4px 10px;
+      border-radius: 7px;
+      border: 1px solid var(--color-border-info, rgba(56, 189, 248, 0.52));
+      background: var(--color-background-info, rgba(56, 189, 248, 0.16));
+      color: var(--color-text-info, #38bdf8);
+      font-size: 11px;
+      font-weight: 700;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .ai-start-btn:hover:not(:disabled) {
+      filter: brightness(1.08);
+    }
+    .ai-start-btn:disabled {
+      opacity: 0.55;
+      cursor: wait;
+    }
+    .ai-stop-btn {
+      padding: 4px 8px;
+      border-radius: 7px;
+      border: 1px solid rgba(239, 68, 68, 0.5);
+      background: rgba(239, 68, 68, 0.14);
+      color: #fca5a5;
+      font-size: 10.5px;
+      font-weight: 700;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .ai-closed-note {
+      font-size: 10.5px;
+      color: var(--color-text-secondary, #9ca3af);
+    }
+    .ai-slot-list, .sub-model-list {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      margin-top: 2px;
+    }
+    .ai-slot-row, .sub-model-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 7px;
+      border-radius: 7px;
+      font-size: 10.5px;
+      background: rgba(255, 255, 255, 0.03);
+      border: 1px solid rgba(255, 255, 255, 0.06);
+    }
+    .ai-slot-row.slot-run, .sub-model-row.is-running {
+      border-color: rgba(16, 185, 129, 0.42);
+      background: rgba(16, 185, 129, 0.09);
+    }
+    .ai-slot-badge {
+      padding: 1px 5px;
+      border-radius: 5px;
+      font-size: 10px;
+      font-weight: 700;
+      background: rgba(56, 189, 248, 0.16);
+      color: #7dd3fc;
+      flex-shrink: 0;
+    }
+    .ai-slot-name, .sub-m-name {
+      font-weight: 600;
+      color: var(--color-text-primary, #f4f4f5);
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .ai-slot-state, .sub-m-meta {
+      font-size: 10px;
+      color: var(--color-text-tertiary, #71717a);
+      white-space: nowrap;
+      margin-left: auto;
+    }
+    .ai-slot-model, .sub-m-pill {
+      padding: 1px 6px;
+      border-radius: 999px;
+      font-size: 10px;
+      font-weight: 600;
+      background: rgba(255, 255, 255, 0.07);
+      color: var(--color-text-secondary, #cbd5e1);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .ai-slot-model.is-real, .sub-m-pill {
+      background: rgba(16, 185, 129, 0.14);
+      color: #6ee7b7;
+      border: 1px solid rgba(16, 185, 129, 0.3);
+    }
   </style>
 </head>
 <body>

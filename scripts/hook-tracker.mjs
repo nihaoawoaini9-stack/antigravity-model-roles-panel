@@ -17,6 +17,13 @@ import {
   tryBuildFastLosslessCompactCmd,
   writeJsonAtomic,
 } from './cache-guard-lib.mjs';
+import {
+  detectWorkflowChatCommand,
+  evaluateAutoIterateGate,
+  evaluateWorkflowHook,
+  isAutoIterateLaunchPrompt,
+  isWorkflowApprovalPrompt,
+} from './workflow-rules-lib.mjs';
 
 function readStdinSync() {
   try {
@@ -94,20 +101,37 @@ function evaluateSmartReadSaver(payload) {
 
   const isJunkOrLock = guard.blockJunkFileReads !== false && JUNK_OR_LOCK_PATH_RE.test(rawPath);
 
-  // Trim oversized explicit line ranges (>360 lines on normal code, >120 lines on junk/lock files)
+  // Trim oversized explicit line ranges while ALWAYS preserving caller's StartLine (never reset back to line 1!)
   if (hasRange) {
-    const sLine = Number(args.StartLine ?? args.start_line ?? 1);
-    const eLine = Number(args.EndLine ?? args.end_line ?? 0);
+    const sLineRaw = Number(args.StartLine ?? args.start_line ?? 1);
+    const sLine = Number.isFinite(sLineRaw) && sLineRaw >= 1 ? Math.floor(sLineRaw) : 1;
+    const eLineRaw = Number(args.EndLine ?? args.end_line ?? 0);
+    const eLine = Number.isFinite(eLineRaw) && eLineRaw > 0 ? Math.floor(eLineRaw) : 0;
+    const useSnake = 'start_line' in args || 'end_line' in args;
+
     if (isJunkOrLock) {
-      if (Number.isFinite(sLine) && Number.isFinite(eLine) && eLine > 0 && eLine - sLine <= 120) {
+      if (eLine > 0 && eLine - sLine <= 120) {
         return null;
       }
-    } else if (
-      Number.isFinite(sLine) &&
-      Number.isFinite(eLine) &&
-      eLine > 0 &&
-      eLine - sLine > 360
-    ) {
+      const cappedEnd = Math.max(sLine, sLine + 119);
+      const savedBytes = eLine > cappedEnd ? Math.min(40000, (eLine - cappedEnd) * 36) : 4096;
+      if (savedBytes >= 1200) {
+        recordSmartReadCapSave({
+          convId: String(payload.conversationId || ''),
+          savedBytes,
+          kind: 'junkBlock',
+          target: rawPath,
+        });
+      }
+      return {
+        decision: 'allow',
+        overwrite: useSnake
+          ? { start_line: sLine, end_line: cappedEnd }
+          : { StartLine: sLine, EndLine: cappedEnd },
+      };
+    }
+
+    if (eLine > 0 && eLine - sLine > 360) {
       let actualSize = 0;
       try {
         if (!fs.existsSync(rawPath)) return null;
@@ -130,16 +154,36 @@ function evaluateSmartReadSaver(payload) {
           target: rawPath,
         });
       }
-      const useSnake = 'start_line' in args || 'end_line' in args;
       return {
         decision: 'allow',
         overwrite: useSnake
           ? { start_line: sLine, end_line: cappedEnd }
           : { StartLine: sLine, EndLine: cappedEnd },
       };
-    } else {
-      return null;
     }
+
+    if (eLine === 0 && (args.StartLine !== undefined || args.start_line !== undefined)) {
+      let actualSize = 0;
+      try {
+        if (!fs.existsSync(rawPath)) return null;
+        const stRange = fs.statSync(rawPath);
+        if (!stRange.isFile()) return null;
+        actualSize = stRange.size;
+      } catch {
+        return null;
+      }
+      if (actualSize <= 14336) return null;
+      const capSpan = Math.max(80, Number(guard.smartReadCapLines || 260));
+      const cappedEnd = Math.max(sLine, sLine + capSpan - 1);
+      return {
+        decision: 'allow',
+        overwrite: useSnake
+          ? { start_line: sLine, end_line: cappedEnd }
+          : { StartLine: sLine, EndLine: cappedEnd },
+      };
+    }
+
+    return null;
   }
 
   try {
@@ -209,8 +253,18 @@ function evaluateColdRefillGuard(payload, topLevel) {
   const guard = readGuardConfig();
   if (!guard.enabled) return null;
 
-  const promptText = String(payload.lastUserInput || '');
+  const promptText = String(payload.lastUserInput || '').trim();
   if (isExemptUserInput(promptText)) return null;
+  // Never let cold-cache block swallow panel's own Auto-Iterate launch button or short workflow approvals/toggles
+  if (isAutoIterateLaunchPrompt(promptText)) {
+    return null;
+  }
+  if (
+    promptText.length <= 48 &&
+    (isWorkflowApprovalPrompt(promptText, true) || Boolean(detectWorkflowChatCommand(promptText)))
+  ) {
+    return null;
+  }
 
   const tail = inspectTranscriptCacheTail(payload.transcriptPath);
   if (!tail.hasData || tail.totalContextTokens < guard.minTokens) return null;
@@ -304,8 +358,18 @@ function evaluateInlineCompactReminder(payload, topLevel) {
   const autoClipOn = guard.autoLosslessCompactEnabled === true;
   if (!remindOn && !autoClipOn) return null;
 
-  const promptText = String(payload.lastUserInput || '');
+  const promptText = String(payload.lastUserInput || '').trim();
   if (isExemptUserInput(promptText)) return null;
+  // Never let cold-cache block swallow panel's own Auto-Iterate launch button or short workflow approvals/toggles
+  if (isAutoIterateLaunchPrompt(promptText)) {
+    return null;
+  }
+  if (
+    promptText.length <= 48 &&
+    (isWorkflowApprovalPrompt(promptText, true) || Boolean(detectWorkflowChatCommand(promptText)))
+  ) {
+    return null;
+  }
 
   const convId = String(payload.conversationId || '').trim();
   if (!convId || !payload.transcriptPath) return null;
@@ -489,14 +553,36 @@ function main() {
       const readSaveDecision = evaluateSmartReadSaver(payload);
       if (readSaveDecision) {
         output = readSaveDecision;
+      } else if (eventName === 'PreToolUse') {
+        const aiGate = evaluateAutoIterateGate(payload, topLevel);
+        if (aiGate) {
+          output = aiGate;
+        } else {
+          const wfPreTool = evaluateWorkflowHook(payload, topLevel);
+          if (wfPreTool) output = wfPreTool;
+        }
+      } else if (eventName === 'PostToolUse') {
+        const wfPostTool = evaluateWorkflowHook(payload, topLevel);
+        if (wfPostTool) output = wfPostTool;
+      } else if (eventName === 'Stop') {
+        const wfStop = evaluateWorkflowHook(payload, topLevel);
+        if (wfStop) output = wfStop;
       } else {
+        // Always evaluate auto-iterate & workflow state transitions BEFORE cold-refill terminate so user actions are never lost
+        const aiPreInv = evaluateAutoIterateGate(payload, topLevel);
+        const wfPreInv = evaluateWorkflowHook(payload, topLevel);
         const blockDecision = evaluateColdRefillGuard(payload, topLevel);
         if (blockDecision) {
           output = blockDecision;
         } else {
           const remindDecision = evaluateInlineCompactReminder(payload, topLevel);
-          if (remindDecision) {
-            output = remindDecision;
+          const mergedSteps = [
+            ...(Array.isArray(remindDecision?.injectSteps) ? remindDecision.injectSteps : []),
+            ...(Array.isArray(aiPreInv?.injectSteps) ? aiPreInv.injectSteps : []),
+            ...(Array.isArray(wfPreInv?.injectSteps) ? wfPreInv.injectSteps : []),
+          ];
+          if (mergedSteps.length > 0) {
+            output = { injectSteps: mergedSteps };
           }
         }
       }

@@ -66,16 +66,43 @@ export const DEFAULT_GUARD_CONFIG = Object.freeze({
   smartReadCapEnabled: true,
   smartReadCapLines: 260,
   blockJunkFileReads: true,
+  defaultWorkflowEnabled: false,
 });
 
-export function buildCompactCommand(promptText) {
-  let clean = String(promptText || '')
+export function stripLosslessCompactWrapper(rawText) {
+  let s = String(rawText || '')
     .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, '')
+    .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/gi, '')
     .replace(/<USER_REQUEST>|<\/USER_REQUEST>/gi, '')
+    .replace(/<[^>]+>/g, '')
     .replace(/\r?\n+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
-  clean = clean.replace(/^\/compact\b\s*/i, '').trim();
+
+  // Unwrap arbitrarily deep nested "/compact 【无损压缩...】必须精确保留：1)核心目标与约束：..." shells
+  for (let i = 0; i < 12; i++) {
+    const before = s;
+    s = s.replace(/^\/compact\b\s*/i, '').trim();
+    if (/^【无损压缩[^】]*】/.test(s)) {
+      const m = s.match(/1\)\s*核心目标与约束[：:]\s*([\s\S]*)$/);
+      if (m) {
+        s = m[1].trim();
+      } else {
+        s = s.replace(/^【无损压缩[^】]*】(?:必须精确保留[：:])?\s*/, '').trim();
+      }
+      s = s.split(/[；;]\s*2\)\s*关键文件/)[0].trim();
+      s = s.split(/。\s*直接丢弃[：:]/)[0].trim();
+    }
+    if (s === before) break;
+  }
+
+  s = s.replace(/^当前用户核心目标、全部硬性约束与偏好$/g, '').trim();
+  if (s.includes('[agy-dart TTL保活')) return '';
+  return s;
+}
+
+export function buildCompactCommand(promptText) {
+  let clean = stripLosslessCompactWrapper(promptText);
   if (!clean) return '/compact 继续';
   if (clean.length > 3500) {
     clean = clean.slice(0, 3500).trim();
@@ -279,6 +306,10 @@ export function readGuardConfig() {
         typeof raw.blockJunkFileReads === 'boolean'
           ? raw.blockJunkFileReads
           : DEFAULT_GUARD_CONFIG.blockJunkFileReads,
+      defaultWorkflowEnabled:
+        typeof raw.defaultWorkflowEnabled === 'boolean'
+          ? raw.defaultWorkflowEnabled
+          : DEFAULT_GUARD_CONFIG.defaultWorkflowEnabled,
     };
   } catch {
     return { ...DEFAULT_GUARD_CONFIG };
@@ -317,6 +348,9 @@ export function saveGuardConfig(patch = {}) {
       : {}),
     ...(typeof patch.blockJunkFileReads === 'boolean'
       ? { blockJunkFileReads: patch.blockJunkFileReads }
+      : {}),
+    ...(typeof patch.defaultWorkflowEnabled === 'boolean'
+      ? { defaultWorkflowEnabled: patch.defaultWorkflowEnabled }
       : {}),
   };
   writeJsonAtomic(getGuardConfigPath(), next);
@@ -1379,8 +1413,15 @@ export function recordSmartReadCapSave({ convId = '', savedBytes = 0, kind = 're
       junkCount: (Number(prev.junkCount) || 0) + (kind === 'junkBlock' ? 1 : 0),
       bytes: (Number(prev.bytes) || 0) + cleanBytes,
       tokens: (Number(prev.tokens) || 0) + estTokens,
+      updatedAtMs: Date.now(),
       recent: nextRecent,
     };
+    // Keep perConv bounded to latest 30 conversations so Hook startup stays fast
+    const entries = Object.entries(stats.perConv);
+    if (entries.length > 30) {
+      entries.sort((a, b) => Number(b[1]?.updatedAtMs || 0) - Number(a[1]?.updatedAtMs || 0));
+      stats.perConv = Object.fromEntries(entries.slice(0, 30));
+    }
   }
   writeJsonAtomic(getTokenSaverStatsPath(), stats);
 }
@@ -1446,7 +1487,7 @@ export function readConversationNativeSummary(conversationId = '') {
 
     const children = db
       .prepare(
-        'SELECT conversation_id, agent_name, step_count, status, last_modified_time FROM conversation_summaries WHERE parent_conversation_id = ? ORDER BY rowid DESC',
+        'SELECT conversation_id, title, agent_name, step_count, status, last_modified_time FROM conversation_summaries WHERE parent_conversation_id = ? ORDER BY rowid DESC',
       )
       .all(conversationId);
 
@@ -1475,7 +1516,9 @@ export function readConversationNativeSummary(conversationId = '') {
         const modMs = parseAnySqlTimeMs(ch.last_modified_time);
         recentChildren.push({
           id: String(ch.conversation_id || '').slice(0, 8),
+          fullId: String(ch.conversation_id || ''),
           agentName,
+          roleTitle: String(ch.title || '').trim(),
           stepCount: chSteps,
           isRunning: chRunning,
           timeLabel: formatTimeHMS(modMs),
@@ -1610,6 +1653,100 @@ export function getConversationDescendantEntries(conversationId = '') {
 
 export function getConversationDescendantIds(conversationId = '') {
   return getConversationDescendantEntries(conversationId).map((e) => e.id);
+}
+
+export function readSubagentModelDetails(conversationId = '') {
+  if (!conversationId) return [];
+  const sumDbPath = path.join(os.homedir(), '.gemini', 'antigravity', 'conversation_summaries.db');
+  const brainDir = path.join(os.homedir(), '.gemini', 'antigravity', 'brain');
+  const metaById = new Map();
+  if (fs.existsSync(sumDbPath)) {
+    let db = null;
+    try {
+      const DatabaseSync = getDatabaseSync();
+      db = new DatabaseSync(sumDbPath, { readOnly: true, timeout: 25 });
+      const rows = db
+        .prepare(
+          "SELECT conversation_id, title, agent_name, step_count, status, last_modified_time FROM conversation_summaries WHERE parent_conversation_id IS NOT NULL AND parent_conversation_id != '' ORDER BY rowid DESC",
+        )
+        .all();
+      for (const r of rows || []) {
+        const cid = String(r.conversation_id || '');
+        if (!cid) continue;
+        metaById.set(cid, {
+          title: String(r.title || '').trim(),
+          agentName: String(r.agent_name || 'subagent').trim() || 'subagent',
+          stepCount: Math.max(0, Number(r.step_count) || 0),
+          isRunning: String(r.status || '') === 'CASCADE_RUN_STATUS_RUNNING',
+          lastModifiedMs: parseAnySqlTimeMs(r.last_modified_time),
+        });
+      }
+    } catch {
+      // ignore
+    } finally {
+      if (db) {
+        try {
+          db.close();
+        } catch {}
+      }
+    }
+  }
+
+  const descendants = getConversationDescendantEntries(conversationId);
+  if (descendants.length === 0) return [];
+
+  const details = [];
+  for (const entry of descendants) {
+    const cid = entry.id;
+    const meta = metaById.get(cid) || {
+      title: '',
+      agentName: entry.agentName || 'subagent',
+      stepCount: 0,
+      isRunning: false,
+      lastModifiedMs: 0,
+    };
+    const ctp = path.join(brainDir, cid, '.system_generated', 'logs', 'transcript.jsonl');
+    const tok = scanSingleSubagentTokens(ctp);
+    const byModel = Array.isArray(tok?.byModel) ? [...tok.byModel] : [];
+    byModel.sort((a, b) => Number(b.totalAllTokens || 0) - Number(a.totalAllTokens || 0));
+    let primaryModel = byModel[0]?.model || '';
+    // Fallback: inspect last PLANNER_RESPONSE model in transcript if token scan had 0 usage yet
+    if (!primaryModel && fs.existsSync(ctp)) {
+      try {
+        const st = fs.statSync(ctp);
+        const sz = Math.min(st.size, 32768);
+        const fd = fs.openSync(ctp, 'r');
+        const buf = Buffer.alloc(sz);
+        fs.readSync(fd, buf, 0, sz, Math.max(0, st.size - sz));
+        fs.closeSync(fd);
+        const matches = buf.toString('utf8').match(/"model"\s*:\s*"([^"]{2,80})"/g);
+        if (matches && matches.length > 0) {
+          const m = matches[matches.length - 1].match(/"([^"]+)"$/);
+          if (m) primaryModel = m[1];
+        }
+      } catch {}
+    }
+    details.push({
+      id: cid.slice(0, 8),
+      fullId: cid,
+      agentName: meta.agentName,
+      roleTitle: meta.title,
+      stepCount: meta.stepCount || tok?.steps || 0,
+      isRunning: meta.isRunning,
+      model: primaryModel,
+      models: byModel.map((m) => m.model).filter(Boolean),
+      totalTokens: Number(tok?.totalAllTokens || 0),
+      lastModifiedMs: meta.lastModifiedMs,
+      timeLabel: formatTimeHMS(meta.lastModifiedMs),
+    });
+  }
+
+  // Sort running first, then newest modified
+  details.sort((a, b) => {
+    if (a.isRunning !== b.isRunning) return a.isRunning ? -1 : 1;
+    return Number(b.lastModifiedMs || 0) - Number(a.lastModifiedMs || 0);
+  });
+  return details.slice(0, 16);
 }
 
 export function readConversationDbTelemetry(conversationId = '') {
@@ -2536,17 +2673,13 @@ export function analyzeRealConversationTranscript(transcriptPath = '') {
         prevStepHadDupRead = false;
         curTurnModelsMap.clear();
         prevToolsForAttr = [];
-        const cleanGoal = String(content || '')
-          .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, '')
-          .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/gi, '')
-          .replace(/<[^>]+>/g, '')
-          .replace(/\s+/g, ' ')
-          .trim()
-          .replace(/^\/compact\b\s*/i, '')
-          .trim();
+        const cleanGoal = stripLosslessCompactWrapper(content);
         if (cleanGoal && !/^(继续|继续完成|ok|yes|好)$/i.test(cleanGoal)) {
-          recentGoals.push(cleanGoal.slice(0, 90) + (cleanGoal.length > 90 ? '...' : ''));
-          if (recentGoals.length > 3) recentGoals.shift();
+          const clipped = cleanGoal.slice(0, 90) + (cleanGoal.length > 90 ? '...' : '');
+          if (recentGoals[recentGoals.length - 1] !== clipped) {
+            recentGoals.push(clipped);
+            if (recentGoals.length > 3) recentGoals.shift();
+          }
         }
         const uTsMs = o.created_at ? Date.parse(o.created_at) : 0;
         const uStep = Number.isFinite(Number(o.step_index)) ? Number(o.step_index) : allSteps.length;
@@ -3720,7 +3853,7 @@ function discoverRecentProjectDirs() {
               }
               try {
                 if (fs.existsSync(cand) && fs.statSync(cand).isDirectory()) {
-                  // Keep top-level project dir (e.g. E:\jiedan\foo or E:\foo, max 3 segments) to avoid sub-folder noise
+                  // Keep top-level project dir (e.g. D:\projects\foo or D:\foo, max 3 segments) to avoid sub-folder noise
                   const parts = cand.split('\\').filter(Boolean);
                   if (parts.length >= 2) {
                     const rootCand = parts.slice(0, Math.min(parts.length, 3)).join('\\');
@@ -3824,14 +3957,12 @@ export function deployWorkspaceIgnores() {
 }
 
 function cleanPendingPromptText(promptText) {
-  let clean = String(promptText || '')
-    .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, '')
-    .replace(/<USER_REQUEST>|<\/USER_REQUEST>/gi, '')
+  const unwrapped = stripLosslessCompactWrapper(promptText);
+  if (!unwrapped) return '';
+  return unwrapped
     .replace(/\r?\n+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
-  clean = clean.replace(/^\/compact\b\s*/i, '').trim();
-  return clean;
 }
 
 export function tryBuildFastLosslessCompactCmd(transcriptPath, pendingPrompt = '') {
