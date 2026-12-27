@@ -37,6 +37,7 @@ import {
 } from '../scripts/cache-guard-lib.mjs';
 import {
   getWorkflowSnapshot,
+  isWorkspaceStopFlagActiveForConv,
   loadAutoIterateState,
   setAutoIterateState,
   setConversationWorkflowState,
@@ -210,8 +211,8 @@ const ITER_SLOTS = [
 
 function readAutoIterateStatus(conversationId = '', workspacePath = '', childSubagents = null, currentModel = '') {
   const cid = String(conversationId || '').trim();
-  const ws = String(workspacePath || '').trim();
   const aiState = loadAutoIterateState(cid || 'default');
+  const ws = String(workspacePath || aiState.lastWorkspacePath || '').trim();
   let hasHistory = false;
   let completedRounds = 0;
   let hasStopFile = false;
@@ -224,14 +225,14 @@ function readAutoIterateStatus(conversationId = '', workspacePath = '', childSub
         const matches = raw.match(/^###\s+第\s*\d+\s*轮迭代结果/gm);
         completedRounds = matches ? matches.length : 0;
       }
-      hasStopFile = fs.existsSync(path.join(ws, '.auto-iterate', 'STOP'));
+      hasStopFile = isWorkspaceStopFlagActiveForConv(ws, cid);
     } catch {
       // ignore
     }
   }
 
-  const rawSubs = cid ? readSubagentModelDetails(cid) : [];
-  const allSubagents = rawSubs.map((d) => ({
+  const rawSubs = cid ? readSubagentModelDetails(cid, 32) : [];
+  const fullSubagents = rawSubs.map((d) => ({
     id: d.id,
     agentName: d.agentName,
     roleTitle: d.roleTitle,
@@ -251,7 +252,7 @@ function readAutoIterateStatus(conversationId = '', workspacePath = '', childSub
       runningIterAgents.push(nm);
     }
   }
-  for (const sub of allSubagents) {
+  for (const sub of fullSubagents) {
     if (!sub.isRunning) continue;
     const hitSlot = ITER_SLOTS.find(
       (sl) => sub.agentName.toLowerCase() === sl.agentName || sl.roleRe.test(sub.roleTitle || ''),
@@ -263,21 +264,26 @@ function readAutoIterateStatus(conversationId = '', workspacePath = '', childSub
 
   const inheritLabel = currentModel ? `继承 · ${formatModelName(currentModel)}` : '继承主模型';
   const slots = ITER_SLOTS.map((sl) => {
-    const matched = allSubagents.find(
+    const matches = fullSubagents.filter(
       (s) => s.agentName.toLowerCase() === sl.agentName || sl.roleRe.test(s.roleTitle || ''),
     );
-    if (matched) {
+    if (matches.length > 0) {
+      const primary = matches[0];
+      const withModel = matches.find((m) => Boolean(m.model)) || primary;
+      const anyRunning = matches.some((m) => m.isRunning);
+      const totalSteps = matches.reduce((sum, m) => sum + (Number(m.stepCount) || 0), 0);
       return {
         key: sl.key,
         badge: sl.badge,
         title: sl.title,
         agentName: sl.agentName,
-        status: matched.isRunning ? 'running' : 'done',
-        stepCount: matched.stepCount,
-        shortId: matched.id,
-        model: matched.model,
-        modelDisplay: matched.model ? matched.modelDisplay : inheritLabel,
-        measured: Boolean(matched.model),
+        status: anyRunning ? 'running' : 'done',
+        runCount: matches.length,
+        stepCount: totalSteps,
+        shortId: primary.id,
+        model: withModel.model,
+        modelDisplay: withModel.model ? withModel.modelDisplay : inheritLabel,
+        measured: Boolean(withModel.model),
       };
     }
     return {
@@ -286,6 +292,7 @@ function readAutoIterateStatus(conversationId = '', workspacePath = '', childSub
       title: sl.title,
       agentName: sl.agentName,
       status: 'idle',
+      runCount: 0,
       stepCount: 0,
       shortId: '',
       model: '',
@@ -308,7 +315,7 @@ function readAutoIterateStatus(conversationId = '', workspacePath = '', childSub
     completedRounds,
     runningIterAgents,
     slots,
-    allSubagents,
+    allSubagents: fullSubagents.slice(0, 16),
   };
 }
 
@@ -1055,7 +1062,7 @@ async function collectLiveConversationSnapshot(options = {}) {
 
 const server = new McpServer({
   name: 'model-roles-panel',
-  version: '2.8.0',
+  version: '2.9.0',
 });
 
 server.registerResource(
@@ -1367,6 +1374,19 @@ server.registerTool(
   },
 );
 
+async function resolveQuickTargetConvId(args = {}, hostMetaId = '') {
+  const direct = String(args?.conversationId || '').trim();
+  if (direct) return direct;
+  if (hostMetaId) return hostMetaId;
+  try {
+    const viewed = await pollActiveViewedConversation(args?.prevConversationId || '');
+    if (viewed?.conversationId) return viewed.conversationId;
+  } catch {}
+  const hook = readLatestHookState();
+  if (hook?.conversationId) return hook.conversationId;
+  return 'default';
+}
+
 server.registerTool(
   'toggle_conversation_workflow',
   {
@@ -1383,12 +1403,7 @@ server.registerTool(
   },
   async (args = {}, extra = {}) => {
     const hostMetaId = extractHostMetaConvId(extra);
-    const snapBefore = await collectLiveConversationSnapshot({
-      requestedConversationId: args?.conversationId || '',
-      prevConversationId: args?.prevConversationId || '',
-      hostMetaConvId: hostMetaId,
-    });
-    const targetCid = args?.conversationId || snapBefore?.conversationId || hostMetaId || 'default';
+    const targetCid = await resolveQuickTargetConvId(args, hostMetaId);
     const enabled = Boolean(args?.enabled);
     setConversationWorkflowState(targetCid, {
       enabled,
@@ -1426,12 +1441,7 @@ server.registerTool(
   },
   async (args = {}, extra = {}) => {
     const hostMetaId = extractHostMetaConvId(extra);
-    const snapBefore = await collectLiveConversationSnapshot({
-      requestedConversationId: args?.conversationId || '',
-      prevConversationId: args?.prevConversationId || '',
-      hostMetaConvId: hostMetaId,
-    });
-    const targetCid = args?.conversationId || snapBefore?.conversationId || hostMetaId || 'default';
+    const targetCid = await resolveQuickTargetConvId(args, hostMetaId);
     const stage = args?.stage === 'execute' ? 'execute' : 'plan_gate';
     setConversationWorkflowState(targetCid, {
       enabled: true,
@@ -1504,13 +1514,8 @@ server.registerTool(
   },
   async (args = {}, extra = {}) => {
     const hostMetaId = extractHostMetaConvId(extra);
-    const snapBefore = await collectLiveConversationSnapshot({
-      requestedConversationId: args?.conversationId || '',
-      prevConversationId: args?.prevConversationId || '',
-      hostMetaConvId: hostMetaId,
-    });
-    const targetCid = args?.conversationId || snapBefore?.conversationId || hostMetaId || 'default';
-    const wsPath = snapBefore?.workspacePath || '';
+    const targetCid = await resolveQuickTargetConvId(args, hostMetaId);
+    const wsPath = targetCid && targetCid !== 'default' ? readConversationNativeSummary(targetCid).workspacePath || '' : '';
     const enabled = Boolean(args?.enabled);
     const patch = {
       enabled,

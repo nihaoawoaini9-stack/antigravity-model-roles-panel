@@ -432,6 +432,7 @@ interface AutoIterateSlot {
   title: string;
   agentName: string;
   status: 'running' | 'done' | 'idle';
+  runCount?: number;
   stepCount: number;
   shortId: string;
   model: string;
@@ -1169,11 +1170,16 @@ function renderAutoIterateLaunchBar(data: LiveSnapshot): string {
           ${slots
             .map((sl) => {
               const stCls = sl.status === 'running' ? 'slot-run' : sl.status === 'done' ? 'slot-done' : 'slot-idle';
+              const runs = Number(sl.runCount || 0);
               const stLabel =
                 sl.status === 'running'
-                  ? `运行中 · ${sl.stepCount}步`
+                  ? runs > 1
+                    ? `运行中 · ${runs}次/${sl.stepCount}步`
+                    : `运行中 · ${sl.stepCount}步`
                   : sl.status === 'done'
-                  ? `${sl.stepCount}步`
+                  ? runs > 1
+                    ? `${runs}次 · ${sl.stepCount}步`
+                    : `${sl.stepCount}步`
                   : '待命';
               return `
                 <div class="ai-slot-row ${stCls}">

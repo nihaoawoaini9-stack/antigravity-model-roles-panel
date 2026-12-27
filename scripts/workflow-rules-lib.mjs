@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   getStateDir,
+  readConversationNativeSummary,
   readGuardConfig,
   saveGuardConfig,
   writeJsonAtomic,
@@ -122,9 +123,36 @@ export function loadWorkflowState(conversationId) {
   }
 }
 
+function pruneSessionDir(dir, keepName = '', maxFiles = 60) {
+  try {
+    const names = fs.readdirSync(dir).filter((f) => f.endsWith('.json'));
+    if (names.length <= maxFiles + 15) return;
+    const ranked = names
+      .map((name) => {
+        const full = path.join(dir, name);
+        try {
+          return { name, full, mtimeMs: fs.statSync(full).mtimeMs };
+        } catch {
+          return { name, full, mtimeMs: 0 };
+        }
+      })
+      .sort((a, b) => b.mtimeMs - a.mtimeMs);
+    for (const item of ranked.slice(maxFiles)) {
+      if (item.name === keepName) continue;
+      try {
+        fs.unlinkSync(item.full);
+      } catch {}
+    }
+  } catch {
+    // ignore
+  }
+}
+
 export function saveWorkflowState(conversationId, state) {
   state.updatedAt = new Date().toISOString();
-  writeJsonAtomic(getWorkflowSessionPath(conversationId), state);
+  const outPath = getWorkflowSessionPath(conversationId);
+  writeJsonAtomic(outPath, state);
+  pruneSessionDir(path.dirname(outPath), path.basename(outPath), 60);
   return state;
 }
 
@@ -324,6 +352,23 @@ function getAutoIterateStatePath(conversationId) {
   return path.join(dir, `${safeId}.json`);
 }
 
+export function isWorkspaceStopFlagActiveForConv(workspacePath, conversationId = '') {
+  const ws = String(workspacePath || '').trim();
+  if (!ws) return false;
+  try {
+    const flagPath = path.join(ws, '.auto-iterate', 'STOP');
+    if (!fs.existsSync(flagPath)) return false;
+    const raw = fs.readFileSync(flagPath, 'utf8');
+    const m = raw.match(/^conversation_id=(.+)$/m);
+    const ownerCid = m ? m[1].trim() : '';
+    const cid = String(conversationId || '').trim();
+    if (!ownerCid || !cid || ownerCid === 'default') return true;
+    return ownerCid === cid;
+  } catch {
+    return false;
+  }
+}
+
 export function loadAutoIterateState(conversationId) {
   const cid = String(conversationId || 'default').trim() || 'default';
   const fallback = {
@@ -332,6 +377,7 @@ export function loadAutoIterateState(conversationId) {
     runningIntent: false,
     stopRequested: false,
     rounds: 2,
+    lastWorkspacePath: '',
     updatedAt: '',
   };
   try {
@@ -348,10 +394,12 @@ export function loadAutoIterateState(conversationId) {
 export function setAutoIterateState(conversationId, patch = {}, workspacePath = '') {
   const cid = String(conversationId || 'default').trim() || 'default';
   const cur = loadAutoIterateState(cid);
+  const ws = String(workspacePath || patch.lastWorkspacePath || cur.lastWorkspacePath || '').trim();
   const next = {
     ...cur,
     ...patch,
     conversationId: cid,
+    lastWorkspacePath: ws,
     updatedAt: new Date().toISOString(),
   };
   if (patch.enabled === false) {
@@ -360,10 +408,11 @@ export function setAutoIterateState(conversationId, patch = {}, workspacePath = 
   } else if (patch.enabled === true && patch.stopRequested === undefined) {
     next.stopRequested = false;
   }
-  writeJsonAtomic(getAutoIterateStatePath(cid), next);
+  const outPath = getAutoIterateStatePath(cid);
+  writeJsonAtomic(outPath, next);
+  pruneSessionDir(path.dirname(outPath), path.basename(outPath), 60);
 
   // Sync workspace .auto-iterate/STOP flag so any running auto_iterate_workflow.py halts cleanly at next boundary
-  const ws = String(workspacePath || '').trim();
   if (ws && fs.existsSync(ws)) {
     try {
       const flagDir = path.join(ws, '.auto-iterate');
@@ -382,7 +431,7 @@ export function setAutoIterateState(conversationId, patch = {}, workspacePath = 
 }
 
 export function evaluateAutoIterateGate(payload, topLevel = true) {
-  if (!topLevel || !payload || typeof payload !== 'object') return null;
+  if (!payload || typeof payload !== 'object') return null;
   const convId = String(payload.conversationId || 'default');
   const ev = String(payload.hookEventName || '');
   const rawInput = String(payload.lastUserInput || payload.prompt || '').trim();
@@ -390,6 +439,7 @@ export function evaluateAutoIterateGate(payload, topLevel = true) {
   const primaryWs = wsPaths[0] || '';
 
   if (ev === 'PreInvocation') {
+    if (!topLevel) return null;
     const invNum = Number(payload.invocationNum ?? 0);
     if (invNum !== 0) return null;
     if (isAutoIterateStopPrompt(rawInput)) {
@@ -423,12 +473,30 @@ export function evaluateAutoIterateGate(payload, topLevel = true) {
     if (!isIterSubagent && !isIterWorkflow) return null;
 
     const aiState = loadAutoIterateState(convId);
-    if (aiState.enabled === false || aiState.stopRequested === true) {
+    const wsCheck = primaryWs || aiState.lastWorkspacePath || String(args.Cwd || args.cwd || '').trim();
+    const stopFlagActive = isWorkspaceStopFlagActiveForConv(wsCheck, topLevel ? convId : '');
+    if (aiState.enabled === false || aiState.stopRequested === true || stopFlagActive) {
       return {
         decision: 'deny',
         reason:
           '[强化命中 · 自主迭代已关闭] 用户已在「强化命中」侧边栏关闭/停止本对话的自主迭代！严禁继续派生子1–子4或启动 auto_iterate_workflow.py，请直接汇总当前进度停止迭代。',
       };
+    }
+    return null;
+  }
+
+  if (ev === 'Stop') {
+    if (!topLevel || String(payload.terminationReason || '') !== 'NO_TOOL_CALL') return null;
+    const aiState = loadAutoIterateState(convId);
+    if (!aiState.runningIntent) return null;
+    const native = readConversationNativeSummary(convId);
+    const hasRunningIter = Array.isArray(native?.childSubagents?.byAgent)
+      ? native.childSubagents.byAgent.some(
+          (a) => ITER_SUBAGENT_NAMES.has(String(a?.agentName || '').toLowerCase()) && Number(a?.running || 0) > 0,
+        )
+      : false;
+    if (!hasRunningIter && Number(native?.childSubagents?.runningCount || 0) === 0) {
+      setAutoIterateState(convId, { runningIntent: false }, primaryWs || aiState.lastWorkspacePath);
     }
     return null;
   }
@@ -472,9 +540,18 @@ const SECRET_EXPOSURE_PATTERNS = [
   { re: /\bAKIA[0-9A-Z]{16}\b/, label: 'AWS Access Key 明文密钥' },
   { re: /\bsk-[A-Za-z0-9_-]{20,}\b/, label: 'API Secret Key（sk-...）' },
   { re: /\bsk_live_[A-Za-z0-9]{16,}\b/, label: 'Stripe Live Secret Key' },
-  { re: /\b(?:ghp|gho|ghu|ghs)_[A-Za-z0-9]{30,}\b/, label: 'GitHub Token 明文凭据' },
+  { re: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}\b/, label: 'GitHub Token 明文凭据' },
   { re: /\bgithub_pat_[A-Za-z0-9_]{30,}\b/, label: 'GitHub PAT 明文凭据' },
   { re: /\bAIzaSy[0-9A-Za-z_-]{33}\b/, label: 'Google API Key 明文密钥' },
+  { re: /\bxox[baprs]-[0-9A-Za-z-]{16,}\b/, label: 'Slack Token 明文凭据' },
+  { re: /\bhf_[A-Za-z0-9]{24,}\b/, label: 'HuggingFace Token 明文凭据' },
+  { re: /\bnpm_[A-Za-z0-9]{24,}\b/, label: 'npm Access Token 明文凭据' },
+  { re: /\beyJ[A-Za-z0-9_-]{16,}\.eyJ[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\b/, label: '硬编码 JWT 凭据' },
+  {
+    re: /\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp):\/\/[^:\s'"`/@]*:([^@\s'"`]{8,})@[^\s'"`]+/i,
+    label: '数据库连接串明文密码',
+    checkValue: true,
+  },
   { re: /-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----/, label: '私钥 PEM 内容' },
   {
     re: /\b(?:api[_-]?key|api[_-]?secret|access[_-]?token|secret[_-]?key|client[_-]?secret|private[_-]?key|db[_-]?password|jwt[_-]?secret)\b\s*[:=]\s*['"`](?!\$\{)([A-Za-z0-9_/+=-]{16,})['"`]/i,
@@ -519,7 +596,7 @@ export function detectExposedSecretInText(newText, oldText = '', targetPath = ''
 export function isShellWorkspaceWriteCommand(cmdLine, artifactDirectoryPath, workspacePaths = []) {
   const cmd = String(cmdLine || '');
   const hasExplicitWrite =
-    /(?:set-content|add-content|out-file|\.(?:writefilesync|appendfilesync|writefile)\s*\(|write_text\(|open\([^)]+['"][wa]['"]|sed\s+-i)/i.test(
+    /(?:set-content|add-content|out-file|\[(?:system\.)?io\.file\]::writeall(?:text|lines|bytes)\s*\(|\.(?:writefilesync|appendfilesync|writefile)\s*\(|write_text\(|open\([^)]+['"][wa]['"]|sed\s+-i|\|\s*tee\s+)/i.test(
       cmd,
     );
   // Strip inline code payloads (-e "..." / -c "...") before testing shell > / >> redirections
@@ -745,8 +822,10 @@ export function evaluateWorkflowHook(payload, topLevel = true) {
 
     if (isCompact) {
       state.turn.stopBlockedCount = 0;
+      state.turn.codeEdits = [];
       saveWorkflowState(convId, state);
-      if (!unlockedNow) return null;
+      if (!active) return null;
+      // Always re-inject concise 1-7 workflow rules after /compact because context compaction clears prior reminders
     }
 
     const isTrivial = isControlOrTrivialPrompt(rawInput);

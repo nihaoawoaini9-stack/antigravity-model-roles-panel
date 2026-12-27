@@ -1796,11 +1796,11 @@ container holding the app. Specify either width or maxWidth, and either height o
       </div>
     </section>
   `}function tI(e){let n=Date.now()<Ki,r=e.autoIterate,o=r?r.enabled!==!1:!0,t=!!(r&&(r.runningIntent||(r.runningIterAgents||[]).length>0)),i=r?.runningIterAgents||[],a=Number(r?.completedRounds||0),s=Array.isArray(r?.slots)?r.slots:[],c=o?i.length>0?`<span class="state-chip is-warm">运行中 · ${f(i.join(", "))}</span>`:t?'<span class="state-chip is-warm">已启动</span>':a>0?`<span class="state-chip is-warm">已迭代 ${f(a)} 轮</span>`:'<span class="state-chip is-idle">主→子1→子2→子3→子4→主</span>':'<span class="state-chip is-idle">已关闭</span>',l=[1,2,3].map(d=>`<button type="button" class="seg-btn ${Hi===d?"seg-on":""}" data-iter-rounds="${d}" ${n||Z?"disabled":""}>${d}轮</button>`).join(""),u=o&&s.length>0?`<div class="ai-slot-list">
-          ${s.map(d=>{let g=d.status==="running"?"slot-run":d.status==="done"?"slot-done":"slot-idle",v=d.status==="running"?`运行中 · ${d.stepCount}步`:d.status==="done"?`${d.stepCount}步`:"待命";return`
+          ${s.map(d=>{let g=d.status==="running"?"slot-run":d.status==="done"?"slot-done":"slot-idle",v=Number(d.runCount||0),p=d.status==="running"?v>1?`运行中 · ${v}次/${d.stepCount}步`:`运行中 · ${d.stepCount}步`:d.status==="done"?v>1?`${v}次 · ${d.stepCount}步`:`${d.stepCount}步`:"待命";return`
                 <div class="ai-slot-row ${g}">
                   <span class="ai-slot-badge">${f(d.badge)}</span>
                   <span class="ai-slot-name">${f(d.title)}</span>
-                  <span class="ai-slot-state">${f(v)}</span>
+                  <span class="ai-slot-state">${f(p)}</span>
                   <span class="ai-slot-model ${d.measured?"is-real":""}" title="${f(d.model||d.modelDisplay)}">${f(d.modelDisplay)}</span>
                 </div>`}).join("")}
         </div>`:"";return`

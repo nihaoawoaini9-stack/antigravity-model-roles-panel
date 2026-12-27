@@ -22,6 +22,7 @@ import {
   evaluateAutoIterateGate,
   evaluateWorkflowHook,
   isAutoIterateLaunchPrompt,
+  isAutoIterateStopPrompt,
   isWorkflowApprovalPrompt,
 } from './workflow-rules-lib.mjs';
 
@@ -255,8 +256,8 @@ function evaluateColdRefillGuard(payload, topLevel) {
 
   const promptText = String(payload.lastUserInput || '').trim();
   if (isExemptUserInput(promptText)) return null;
-  // Never let cold-cache block swallow panel's own Auto-Iterate launch button or short workflow approvals/toggles
-  if (isAutoIterateLaunchPrompt(promptText)) {
+  // Never let cold-cache block swallow panel's own Auto-Iterate launch/stop commands or short workflow approvals/toggles
+  if (isAutoIterateLaunchPrompt(promptText) || isAutoIterateStopPrompt(promptText)) {
     return null;
   }
   if (
@@ -360,8 +361,8 @@ function evaluateInlineCompactReminder(payload, topLevel) {
 
   const promptText = String(payload.lastUserInput || '').trim();
   if (isExemptUserInput(promptText)) return null;
-  // Never let cold-cache block swallow panel's own Auto-Iterate launch button or short workflow approvals/toggles
-  if (isAutoIterateLaunchPrompt(promptText)) {
+  // Never let cold-cache block swallow panel's own Auto-Iterate launch/stop commands or short workflow approvals/toggles
+  if (isAutoIterateLaunchPrompt(promptText) || isAutoIterateStopPrompt(promptText)) {
     return null;
   }
   if (
@@ -565,6 +566,7 @@ function main() {
         const wfPostTool = evaluateWorkflowHook(payload, topLevel);
         if (wfPostTool) output = wfPostTool;
       } else if (eventName === 'Stop') {
+        evaluateAutoIterateGate(payload, topLevel);
         const wfStop = evaluateWorkflowHook(payload, topLevel);
         if (wfStop) output = wfStop;
       } else {

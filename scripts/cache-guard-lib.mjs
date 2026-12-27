@@ -137,16 +137,45 @@ export function copyTextToClipboard(text) {
       execFileSync('pbcopy', [], { input: value, encoding: 'utf8', timeout: 2000, stdio: ['pipe', 'ignore', 'ignore'] });
       return true;
     }
-    execFileSync('xclip', ['-selection', 'clipboard'], {
-      input: value,
-      encoding: 'utf8',
-      timeout: 2000,
-      stdio: ['pipe', 'ignore', 'ignore'],
-    });
-    return true;
+    const linuxClipCmds = [
+      ['wl-copy', []],
+      ['xclip', ['-selection', 'clipboard']],
+      ['xsel', ['--clipboard', '--input']],
+    ];
+    for (const [bin, binArgs] of linuxClipCmds) {
+      try {
+        execFileSync(bin, binArgs, {
+          input: value,
+          encoding: 'utf8',
+          timeout: 2000,
+          stdio: ['pipe', 'ignore', 'ignore'],
+        });
+        return true;
+      } catch {
+        // try next clipboard utility
+      }
+    }
+    return false;
   } catch {
     return false;
   }
+}
+
+export function parseWorkspaceUriToPath(rawUri) {
+  const s = String(rawUri || '').trim();
+  if (!s) return '';
+  if (/^file:\/\//i.test(s)) {
+    try {
+      return fileURLToPath(s);
+    } catch {
+      const stripped = decodeURIComponent(s.replace(/^file:\/\//i, ''));
+      if (process.platform === 'win32') {
+        return stripped.replace(/^\/+([A-Za-z]:)/, '$1').replace(/\//g, '\\');
+      }
+      return stripped.startsWith('/') ? stripped : `/${stripped}`;
+    }
+  }
+  return s;
 }
 
 function parseCliDataDir() {
@@ -416,6 +445,15 @@ export function recordBlockedEvent({ convId, tokens, reason, compactCmd = '' }) 
       count: (Number(prev.count) || 0) + 1,
       tokens: (Number(prev.tokens) || 0) + cleanTokens,
     };
+    const perEntries = Object.entries(stats.perConv);
+    if (perEntries.length > 50) {
+      perEntries.sort((a, b) => {
+        if (a[0] === shortId) return -1;
+        if (b[0] === shortId) return 1;
+        return (Number(b[1]?.tokens) || 0) - (Number(a[1]?.tokens) || 0);
+      });
+      stats.perConv = Object.fromEntries(perEntries.slice(0, 50));
+    }
   }
   stats.recentEvents = [
     {
@@ -1549,7 +1587,7 @@ export function readConversationNativeSummary(conversationId = '') {
     let workspacePath = '';
     if (typeof row.workspace_uris === 'string' && row.workspace_uris.trim()) {
       const firstUri = row.workspace_uris.split(/[,\n]/)[0].trim();
-      workspacePath = decodeURIComponent(firstUri.replace(/^file:\/\/\/?/i, '')).replace(/\//g, '\\');
+      workspacePath = parseWorkspaceUriToPath(firstUri);
     }
 
     return {
@@ -1590,6 +1628,7 @@ export function readConversationNativeSummary(conversationId = '') {
 }
 
 const _descendantCache = new Map();
+const _subagentModelFallbackCache = new Map();
 
 export function getConversationDescendantEntries(conversationId = '') {
   if (!conversationId) return [];
@@ -1607,7 +1646,7 @@ export function getConversationDescendantEntries(conversationId = '') {
     db = new DatabaseSync(sumDbPath, { readOnly: true, timeout: 25 });
     const rows = db
       .prepare(
-        "SELECT conversation_id, parent_conversation_id, agent_name FROM conversation_summaries WHERE parent_conversation_id IS NOT NULL AND parent_conversation_id != '' ORDER BY rowid ASC",
+        "SELECT conversation_id, parent_conversation_id, title, agent_name, step_count, status, last_modified_time FROM conversation_summaries WHERE parent_conversation_id IS NOT NULL AND parent_conversation_id != '' ORDER BY rowid ASC",
       )
       .all();
     const byParent = new Map();
@@ -1620,7 +1659,14 @@ export function getConversationDescendantEntries(conversationId = '') {
         list = [];
         byParent.set(p, list);
       }
-      list.push({ id: c, agentName: String(r.agent_name || 'sub').trim() || 'sub' });
+      list.push({
+        id: c,
+        agentName: String(r.agent_name || 'sub').trim() || 'sub',
+        title: String(r.title || '').trim(),
+        stepCount: Math.max(0, Number(r.step_count) || 0),
+        isRunning: String(r.status || '') === 'CASCADE_RUN_STATUS_RUNNING',
+        lastModifiedMs: parseAnySqlTimeMs(r.last_modified_time),
+      });
     }
     const visited = new Set([conversationId]);
     const queue = [conversationId];
@@ -1655,89 +1701,71 @@ export function getConversationDescendantIds(conversationId = '') {
   return getConversationDescendantEntries(conversationId).map((e) => e.id);
 }
 
-export function readSubagentModelDetails(conversationId = '') {
-  if (!conversationId) return [];
-  const sumDbPath = path.join(os.homedir(), '.gemini', 'antigravity', 'conversation_summaries.db');
-  const brainDir = path.join(os.homedir(), '.gemini', 'antigravity', 'brain');
-  const metaById = new Map();
-  if (fs.existsSync(sumDbPath)) {
-    let db = null;
-    try {
-      const DatabaseSync = getDatabaseSync();
-      db = new DatabaseSync(sumDbPath, { readOnly: true, timeout: 25 });
-      const rows = db
-        .prepare(
-          "SELECT conversation_id, title, agent_name, step_count, status, last_modified_time FROM conversation_summaries WHERE parent_conversation_id IS NOT NULL AND parent_conversation_id != '' ORDER BY rowid DESC",
-        )
-        .all();
-      for (const r of rows || []) {
-        const cid = String(r.conversation_id || '');
-        if (!cid) continue;
-        metaById.set(cid, {
-          title: String(r.title || '').trim(),
-          agentName: String(r.agent_name || 'subagent').trim() || 'subagent',
-          stepCount: Math.max(0, Number(r.step_count) || 0),
-          isRunning: String(r.status || '') === 'CASCADE_RUN_STATUS_RUNNING',
-          lastModifiedMs: parseAnySqlTimeMs(r.last_modified_time),
-        });
-      }
-    } catch {
-      // ignore
-    } finally {
-      if (db) {
-        try {
-          db.close();
-        } catch {}
+function readCachedFallbackModelFromTranscript(ctp) {
+  if (!ctp) return '';
+  try {
+    if (!fs.existsSync(ctp)) return '';
+    const st = fs.statSync(ctp);
+    const cached = _subagentModelFallbackCache.get(ctp);
+    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+      return cached.model;
+    }
+    const sz = Math.min(st.size, 32768);
+    let model = '';
+    if (sz > 0) {
+      const fd = fs.openSync(ctp, 'r');
+      try {
+        const buf = Buffer.alloc(sz);
+        fs.readSync(fd, buf, 0, sz, Math.max(0, st.size - sz));
+        const matches = buf.toString('utf8').match(/"model"\s*:\s*"([^"]{2,80})"/g);
+        if (matches && matches.length > 0) {
+          const m = matches[matches.length - 1].match(/"([^"]+)"$/);
+          if (m) model = m[1];
+        }
+      } finally {
+        fs.closeSync(fd);
       }
     }
+    if (_subagentModelFallbackCache.size >= 64) {
+      const oldest = _subagentModelFallbackCache.keys().next().value;
+      if (oldest) _subagentModelFallbackCache.delete(oldest);
+    }
+    _subagentModelFallbackCache.set(ctp, { mtimeMs: st.mtimeMs, size: st.size, model });
+    return model;
+  } catch {
+    return '';
   }
+}
 
+export function readSubagentModelDetails(conversationId = '', limit = 32) {
+  if (!conversationId) return [];
+  const brainDir = path.join(os.homedir(), '.gemini', 'antigravity', 'brain');
   const descendants = getConversationDescendantEntries(conversationId);
   if (descendants.length === 0) return [];
 
   const details = [];
   for (const entry of descendants) {
     const cid = entry.id;
-    const meta = metaById.get(cid) || {
-      title: '',
-      agentName: entry.agentName || 'subagent',
-      stepCount: 0,
-      isRunning: false,
-      lastModifiedMs: 0,
-    };
     const ctp = path.join(brainDir, cid, '.system_generated', 'logs', 'transcript.jsonl');
     const tok = scanSingleSubagentTokens(ctp);
     const byModel = Array.isArray(tok?.byModel) ? [...tok.byModel] : [];
     byModel.sort((a, b) => Number(b.totalAllTokens || 0) - Number(a.totalAllTokens || 0));
     let primaryModel = byModel[0]?.model || '';
-    // Fallback: inspect last PLANNER_RESPONSE model in transcript if token scan had 0 usage yet
-    if (!primaryModel && fs.existsSync(ctp)) {
-      try {
-        const st = fs.statSync(ctp);
-        const sz = Math.min(st.size, 32768);
-        const fd = fs.openSync(ctp, 'r');
-        const buf = Buffer.alloc(sz);
-        fs.readSync(fd, buf, 0, sz, Math.max(0, st.size - sz));
-        fs.closeSync(fd);
-        const matches = buf.toString('utf8').match(/"model"\s*:\s*"([^"]{2,80})"/g);
-        if (matches && matches.length > 0) {
-          const m = matches[matches.length - 1].match(/"([^"]+)"$/);
-          if (m) primaryModel = m[1];
-        }
-      } catch {}
+    if (!primaryModel) {
+      primaryModel = readCachedFallbackModelFromTranscript(ctp);
     }
     details.push({
       id: cid.slice(0, 8),
       fullId: cid,
-      agentName: meta.agentName,
-      roleTitle: meta.title,
-      stepCount: meta.stepCount || tok?.steps || 0,
-      isRunning: meta.isRunning,
+      agentName: entry.agentName || 'subagent',
+      roleTitle: entry.title || '',
+      stepCount: entry.stepCount || tok?.steps || 0,
+      isRunning: Boolean(entry.isRunning),
       model: primaryModel,
       models: byModel.map((m) => m.model).filter(Boolean),
       totalTokens: Number(tok?.totalAllTokens || 0),
-      lastModifiedMs: meta.lastModifiedMs,
-      timeLabel: formatTimeHMS(meta.lastModifiedMs),
+      lastModifiedMs: Number(entry.lastModifiedMs || 0),
+      timeLabel: formatTimeHMS(entry.lastModifiedMs || 0),
     });
   }
 
@@ -1746,7 +1774,7 @@ export function readSubagentModelDetails(conversationId = '') {
     if (a.isRunning !== b.isRunning) return a.isRunning ? -1 : 1;
     return Number(b.lastModifiedMs || 0) - Number(a.lastModifiedMs || 0);
   });
-  return details.slice(0, 16);
+  return details.slice(0, Math.max(1, Number(limit) || 32));
 }
 
 export function readConversationDbTelemetry(conversationId = '') {
@@ -3833,7 +3861,10 @@ function discoverRecentProjectDirs() {
         .sort((a, b) => b.mtimeMs - a.mtimeMs)
         .slice(0, 120);
 
-      const pathRe = /\b([D-Z]:\\[^\s"'<>|*?,\r\n]{2,80})/gi;
+      const pathRe =
+        process.platform === 'win32'
+          ? /\b([D-Z]:\\[^\s"'<>|*?,\r\n]{2,80})/gi
+          : /(?:^|[\s"'(=])(\/(?:Users|home)\/[^\s"'<>|*?,\r\n]{3,90})/g;
       for (const item of ents) {
         try {
           const fd = fs.openSync(item.tp, 'r');
@@ -3843,9 +3874,13 @@ function discoverRecentProjectDirs() {
             const head = buf.toString('utf8', 0, n);
             let m;
             while ((m = pathRe.exec(head)) !== null) {
-              const cand = path.normalize(m[1].replace(/\\+/g, '\\')).replace(/[\\/.]+$/, '');
+              const rawCand =
+                process.platform === 'win32'
+                  ? path.normalize(m[1].replace(/\\+/g, '\\')).replace(/[\\/.]+$/, '')
+                  : path.normalize(m[1]).replace(/\/+$/, '');
+              const cand = rawCand;
               if (
-                /AntigravityData|\.gemini|Windows|Program Files|AppData|\\(?:Python\d*|anaconda\d*|miniconda\d*|nodejs|node_modules|tools|jdk|jre|go|rust|cargo|msys\d*|mingw\d*|git|vscode|cursor|orca)(?:\\|$)/i.test(
+                /AntigravityData|\.gemini|Windows|Program Files|AppData|[\\/](?:Library|Applications|Python\d*|anaconda\d*|miniconda\d*|nodejs|node_modules|tools|jdk|jre|go|rust|cargo|msys\d*|mingw\d*|git|vscode|cursor|orca)(?:[\\/]|$)/i.test(
                   cand,
                 )
               ) {
@@ -3853,12 +3888,22 @@ function discoverRecentProjectDirs() {
               }
               try {
                 if (fs.existsSync(cand) && fs.statSync(cand).isDirectory()) {
-                  // Keep top-level project dir (e.g. D:\projects\foo or D:\foo, max 3 segments) to avoid sub-folder noise
-                  const parts = cand.split('\\').filter(Boolean);
-                  if (parts.length >= 2) {
-                    const rootCand = parts.slice(0, Math.min(parts.length, 3)).join('\\');
-                    if (fs.existsSync(rootCand) && fs.statSync(rootCand).isDirectory()) {
-                      found.add(rootCand);
+                  if (process.platform === 'win32') {
+                    // Keep top-level project dir (e.g. D:\projects\foo or D:\foo, max 3 segments) to avoid sub-folder noise
+                    const parts = cand.split('\\').filter(Boolean);
+                    if (parts.length >= 2) {
+                      const rootCand = parts.slice(0, Math.min(parts.length, 3)).join('\\');
+                      if (fs.existsSync(rootCand) && fs.statSync(rootCand).isDirectory()) {
+                        found.add(rootCand);
+                      }
+                    }
+                  } else {
+                    const parts = cand.split('/').filter(Boolean);
+                    if (parts.length >= 3) {
+                      const rootCand = `/${parts.slice(0, Math.min(parts.length, 4)).join('/')}`;
+                      if (fs.existsSync(rootCand) && fs.statSync(rootCand).isDirectory()) {
+                        found.add(rootCand);
+                      }
                     }
                   }
                 }

@@ -5,7 +5,7 @@
     <strong>100% 本地、单对话真实 Token 与子代理模型遥测 · 缓存命中护盾 · 七步工程规范（1–7）· 可随时启停的四子智能体自主迭代闭环</strong>
   </p>
   <p>
-    <img src="https://img.shields.io/badge/version-2.8.0-10B981?style=flat-square" alt="Version 2.8.0" />
+    <img src="https://img.shields.io/badge/version-2.9.0-10B981?style=flat-square" alt="Version 2.9.0" />
     <img src="https://img.shields.io/badge/Antigravity-MCP%20App%20%2B%20Hooks%20%2B%20Subagents-0EA5E9?style=flat-square" alt="Antigravity Plugin" />
     <img src="https://img.shields.io/badge/license-MIT-8B5CF6?style=flat-square" alt="MIT License" />
     <img src="https://img.shields.io/badge/privacy-100%25%20Local-34D399?style=flat-square" alt="100% Local" />

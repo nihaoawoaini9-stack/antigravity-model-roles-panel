@@ -1,6 +1,6 @@
 {
   "name": "model-roles-panel",
-  "version": "2.8.0",
+  "version": "2.9.0",
   "description": "Antigravity 强化命中插件：单对话真实 Token/子代理模型遥测、七步工程规范按对话护航、阻挡无效缓存重填与无损 /compact、四子智能体自主迭代闭环",
   "license": "MIT",
   "private": true,
