@@ -5,7 +5,7 @@
     <strong>100% 本地、单对话真实 Token 与子代理模型遥测 · 缓存命中护盾 · 七步工程规范（1–7）· 可随时启停的四子智能体自主迭代闭环</strong>
   </p>
   <p>
-    <img src="https://img.shields.io/badge/version-2.9.0-10B981?style=flat-square" alt="Version 2.9.0" />
+    <img src="https://img.shields.io/badge/version-2.9.1-10B981?style=flat-square" alt="Version 2.9.1" />
     <img src="https://img.shields.io/badge/Antigravity-MCP%20App%20%2B%20Hooks%20%2B%20Subagents-0EA5E9?style=flat-square" alt="Antigravity Plugin" />
     <img src="https://img.shields.io/badge/license-MIT-8B5CF6?style=flat-square" alt="MIT License" />
     <img src="https://img.shields.io/badge/privacy-100%25%20Local-34D399?style=flat-square" alt="100% Local" />
@@ -35,7 +35,7 @@
 - **每个子代理真实模型透视**：联合读取本地 `conversation_summaries.db` 与各子代理 `transcript.jsonl`，在 **「本对话模型轨迹 & 子代理」** 卡片中逐条列出当前对话派生的全部子代理（`browser`、`research`、`self`、`iter-*` 等）的真实调用模型、执行步数与运行状态。
 
 ### 2. 缓存命中护盾与无损 `/compact`
-- **冷缓存重填防线**：检测对话空闲超时导致的 Prompt Cache 冷却风险，避免大上下文冷重填；同时智能放行短确认回复（如 `继续`、`1`、`选择方案A`、`确认`）及自主迭代启动指令。
+- **冷缓存轻量提醒（默认不打断）**：检测对话空闲超时导致的 Prompt Cache 冷却风险，默认以 0 Token 轻量提示放行，不报红、不截停消息；如需严控重填费用，可在侧边栏手动开启「超时强拦」（同时自动放行 `继续`、`1`、`选择方案A`、自主迭代启停等短指令）。
 - **智能限读保护**：拦截误读 `node_modules`、锁文件与超大无范围文件；当对大文件/构建产物做安全截断时，严格保留原始 `StartLine` 偏移，不会错误重置回第 1 行。
 - **去套娃无损压缩**：自动生成保留核心目标、硬约束、关键文件路径与未完成验证项的 `/compact` 指令，并自动剥离历史重复包装，杜绝多轮压缩出现套娃文本。
 - **多会话焦点防抢占**：优先锚定当前视图对应的对话 ID，避免后台并发任务抢走侧边栏显示焦点。

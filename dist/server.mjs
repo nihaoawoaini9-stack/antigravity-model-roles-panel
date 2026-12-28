@@ -1062,7 +1062,7 @@ async function collectLiveConversationSnapshot(options = {}) {
 
 const server = new McpServer({
   name: 'model-roles-panel',
-  version: '2.9.0',
+  version: '2.9.1',
 });
 
 server.registerResource(

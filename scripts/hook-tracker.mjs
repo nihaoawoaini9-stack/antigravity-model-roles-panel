@@ -252,7 +252,9 @@ function evaluateColdRefillGuard(payload, topLevel) {
   if (Number.isFinite(invNum) && invNum > 0) return null;
 
   const guard = readGuardConfig();
-  if (!guard.enabled) return null;
+  const hardBlockOn = Boolean(guard.enabled);
+  const softRemindOn = !hardBlockOn && guard.inlineCompactRemindEnabled !== false;
+  if (!hardBlockOn && !softRemindOn) return null;
 
   const promptText = String(payload.lastUserInput || '').trim();
   if (isExemptUserInput(promptText)) return null;
@@ -278,6 +280,7 @@ function evaluateColdRefillGuard(payload, topLevel) {
   const incomingModel = String(payload.modelName || '').trim();
   const lastModel = String(tail.lastModel || '').trim();
   const isModelSwitch =
+    hardBlockOn &&
     guard.blockModelSwitch &&
     Boolean(incomingModel) &&
     incomingModel.toLowerCase() !== 'auto' &&
@@ -285,6 +288,42 @@ function evaluateColdRefillGuard(payload, topLevel) {
     incomingModel.toLowerCase() !== lastModel.toLowerCase();
 
   if (!isCold && !isModelSwitch) return null;
+
+  // Default gentle mode (guard.enabled=false): show a single 0-token non-blocking tip, NEVER terminate or show red error!
+  if (!hardBlockOn) {
+    const convId = String(payload.conversationId || '').trim();
+    const state = readCompactRemindState();
+    const now = Date.now();
+    const prev = convId ? state[convId] : null;
+    if (prev && now - Number(prev.ts || 0) < 300000) {
+      return null;
+    }
+    if (convId) {
+      state[convId] = {
+        ts: now,
+        stepIdx: Number(payload.initialNumSteps || 0),
+        tokens: tail.totalContextTokens,
+        copied: false,
+      };
+      try {
+        writeCompactRemindState(state);
+      } catch {}
+    }
+    const md = `> 🧊 **强化命中 · 缓存已冷却**（${formatTokensExact(tail.totalContextTokens)} tokens · 静置 ${formatDurationZh(idleSec)}）· 本次已直接放行；如需压缩可随时在右侧面板点 **复制 /compact**。`;
+    return {
+      injectSteps: [
+        {
+          systemMessage: {
+            systemMessage: '',
+            metadata: {
+              user_markdown: md,
+            },
+          },
+        },
+      ],
+      terminationBehavior: '',
+    };
+  }
 
   const bypass = checkAndConsumeBypass(
     payload.conversationId || '',
@@ -574,11 +613,12 @@ function main() {
         const aiPreInv = evaluateAutoIterateGate(payload, topLevel);
         const wfPreInv = evaluateWorkflowHook(payload, topLevel);
         const blockDecision = evaluateColdRefillGuard(payload, topLevel);
-        if (blockDecision) {
+        if (blockDecision && blockDecision.terminationBehavior === 'terminate') {
           output = blockDecision;
         } else {
-          const remindDecision = evaluateInlineCompactReminder(payload, topLevel);
+          const remindDecision = blockDecision ? null : evaluateInlineCompactReminder(payload, topLevel);
           const mergedSteps = [
+            ...(Array.isArray(blockDecision?.injectSteps) ? blockDecision.injectSteps : []),
             ...(Array.isArray(remindDecision?.injectSteps) ? remindDecision.injectSteps : []),
             ...(Array.isArray(aiPreInv?.injectSteps) ? aiPreInv.injectSteps : []),
             ...(Array.isArray(wfPreInv?.injectSteps) ? wfPreInv.injectSteps : []),

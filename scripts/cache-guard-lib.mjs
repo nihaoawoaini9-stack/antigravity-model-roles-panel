@@ -54,8 +54,8 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const PLUGIN_ROOT = path.resolve(__dirname, '..');
 
 export const DEFAULT_GUARD_CONFIG = Object.freeze({
-  enabled: true,
-  minTokens: 100000,
+  enabled: false,
+  minTokens: 180000,
   ttlSec: 300,
   blockModelSwitch: true,
   doubleSendWindowSec: 180,
