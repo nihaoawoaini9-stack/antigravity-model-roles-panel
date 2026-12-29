@@ -426,6 +426,21 @@ interface WorkflowSnapshot {
   rules: WorkflowRuleItem[];
 }
 
+interface AdvisorRuleItem {
+  step: number;
+  id: string;
+  title: string;
+  prompt: string;
+}
+
+interface AdvisorSnapshot {
+  conversationId: string;
+  enabled: boolean;
+  explicitToggle: boolean | null;
+  defaultEnabled: boolean;
+  rules: AdvisorRuleItem[];
+}
+
 interface AutoIterateSlot {
   key: string;
   badge: string;
@@ -491,6 +506,7 @@ interface LiveSnapshot {
   transcript: TranscriptTelemetry | null;
   dbTelemetry: DbTelemetry | null;
   workflow?: WorkflowSnapshot;
+  advisor?: AdvisorSnapshot;
   autoIterate?: AutoIterateStatus;
   live: {
     hasData: boolean;
@@ -515,6 +531,7 @@ interface LiveSnapshot {
     compactWarnTokens?: number;
     autoLosslessCompactEnabled?: boolean;
     defaultWorkflowEnabled?: boolean;
+    defaultAdvisorEnabled?: boolean;
     inlineCompactRemindEnabled?: boolean;
     smartReadCapEnabled?: boolean;
     smartReadCapLines?: number;
@@ -1133,6 +1150,61 @@ function renderSevenStepWorkflowSection(data: LiveSnapshot): string {
           <span>新对话默认开启</span>
         </label>
         <span class="mono-dim">${on ? '1–7 全套生效 · 本对话独立' : '仅控制本对话'}</span>
+      </div>
+    </section>
+  `;
+}
+
+function renderIndependentAdvisorSection(data: LiveSnapshot): string {
+  const adv = data.advisor;
+  if (!adv) return '';
+  const on = Boolean(adv.enabled);
+  const rules = Array.isArray(adv.rules) ? adv.rules : [];
+
+  const rulesHtml = on
+    ? `<div class="wf-list">
+        ${rules
+          .map(
+            (r) => `
+              <div class="wf-row wf-unified">
+                <span class="wf-num">${esc(r.step)}</span>
+                <span class="wf-txt"><b>${esc(r.title)}</b> · ${esc(r.prompt)}</span>
+              </div>`,
+          )
+          .join('')}
+      </div>`
+    : '';
+
+  return `
+    <section class="panel wf-card ${on ? 'wf-on' : 'wf-off'}">
+      <div class="wf-head">
+        <div class="wf-title-wrap">
+          <span class="sec-title">独立顾问模式（6 条）</span>
+          <span class="state-chip ${on ? 'is-warm' : 'is-idle'}">
+            ${on ? '不迎合 · 直指风险' : '本对话未启用'}
+          </span>
+        </div>
+        <div class="wf-actions">
+          <button
+            id="adv-main-toggle-btn"
+            class="wf-toggle ${on ? 'is-on' : 'is-off'}"
+            type="button"
+            role="switch"
+            aria-checked="${on ? 'true' : 'false'}"
+            ${savingGuard ? 'disabled' : ''}
+          >
+            <span class="wf-track"><span class="wf-thumb"></span></span>
+            <span>${on ? '已开启' : '已关闭'}</span>
+          </button>
+        </div>
+      </div>
+      ${rulesHtml}
+      <div class="wf-foot">
+        <label class="wf-default-chk">
+          <input id="adv-default-chk" type="checkbox" ${adv.defaultEnabled ? 'checked' : ''} ${savingGuard ? 'disabled' : ''} />
+          <span>新对话默认开启</span>
+        </label>
+        <span class="mono-dim">${on ? '本对话生效 · 事实/推测/建议分离' : '仅控制本对话'}</span>
       </div>
     </section>
   `;
@@ -2424,6 +2496,8 @@ function computeRenderSignature(data: LiveSnapshot): string {
     Boolean(data.workflow?.enabled),
     data.workflow?.stage || 'plan_gate',
     Boolean(data.workflow?.defaultEnabled),
+    Boolean(data.advisor?.enabled),
+    Boolean(data.advisor?.defaultEnabled),
     autoIterateRounds,
     Date.now() < autoIterateCooldownUntil,
     data.autoIterate?.enabled !== false,
@@ -2559,6 +2633,8 @@ function render(data: LiveSnapshot, forceDom = false, updateTimerAnchor = false)
       ${renderActiveConversationBanner(data)}
 
       ${renderSevenStepWorkflowSection(data)}
+
+      ${renderIndependentAdvisorSection(data)}
 
       ${renderAutoIterateLaunchBar(data)}
 
@@ -2744,6 +2820,18 @@ function render(data: LiveSnapshot, forceDom = false, updateTimerAnchor = false)
   document.getElementById('wf-default-chk')?.addEventListener('change', (ev) => {
     const checked = (ev.target as HTMLInputElement)?.checked;
     void runWorkflowTool('toggle_default_workflow', { enabled: Boolean(checked) });
+  });
+
+  document.getElementById('adv-main-toggle-btn')?.addEventListener('click', () => {
+    if (!lastData?.advisor) return;
+    void runWorkflowTool('toggle_advisor_mode', {
+      enabled: !lastData.advisor.enabled,
+    });
+  });
+
+  document.getElementById('adv-default-chk')?.addEventListener('change', (ev) => {
+    const checked = (ev.target as HTMLInputElement)?.checked;
+    void runWorkflowTool('toggle_default_advisor', { enabled: Boolean(checked) });
   });
 
   rootEl.querySelectorAll<HTMLButtonElement>('[data-iter-rounds]').forEach((el) => {

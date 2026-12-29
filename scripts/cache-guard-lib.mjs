@@ -67,6 +67,7 @@ export const DEFAULT_GUARD_CONFIG = Object.freeze({
   smartReadCapLines: 260,
   blockJunkFileReads: true,
   defaultWorkflowEnabled: false,
+  defaultAdvisorEnabled: false,
 });
 
 export function stripLosslessCompactWrapper(rawText) {
@@ -339,6 +340,10 @@ export function readGuardConfig() {
         typeof raw.defaultWorkflowEnabled === 'boolean'
           ? raw.defaultWorkflowEnabled
           : DEFAULT_GUARD_CONFIG.defaultWorkflowEnabled,
+      defaultAdvisorEnabled:
+        typeof raw.defaultAdvisorEnabled === 'boolean'
+          ? raw.defaultAdvisorEnabled
+          : DEFAULT_GUARD_CONFIG.defaultAdvisorEnabled,
     };
   } catch {
     return { ...DEFAULT_GUARD_CONFIG };
@@ -380,6 +385,9 @@ export function saveGuardConfig(patch = {}) {
       : {}),
     ...(typeof patch.defaultWorkflowEnabled === 'boolean'
       ? { defaultWorkflowEnabled: patch.defaultWorkflowEnabled }
+      : {}),
+    ...(typeof patch.defaultAdvisorEnabled === 'boolean'
+      ? { defaultAdvisorEnabled: patch.defaultAdvisorEnabled }
       : {}),
   };
   writeJsonAtomic(getGuardConfigPath(), next);

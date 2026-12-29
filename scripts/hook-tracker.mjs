@@ -18,7 +18,9 @@ import {
   writeJsonAtomic,
 } from './cache-guard-lib.mjs';
 import {
+  detectAdvisorChatCommand,
   detectWorkflowChatCommand,
+  evaluateAdvisorHook,
   evaluateAutoIterateGate,
   evaluateWorkflowHook,
   isAutoIterateLaunchPrompt,
@@ -264,7 +266,9 @@ function evaluateColdRefillGuard(payload, topLevel) {
   }
   if (
     promptText.length <= 48 &&
-    (isWorkflowApprovalPrompt(promptText, true) || Boolean(detectWorkflowChatCommand(promptText)))
+    (isWorkflowApprovalPrompt(promptText, true) ||
+      Boolean(detectWorkflowChatCommand(promptText)) ||
+      Boolean(detectAdvisorChatCommand(promptText)))
   ) {
     return null;
   }
@@ -406,7 +410,9 @@ function evaluateInlineCompactReminder(payload, topLevel) {
   }
   if (
     promptText.length <= 48 &&
-    (isWorkflowApprovalPrompt(promptText, true) || Boolean(detectWorkflowChatCommand(promptText)))
+    (isWorkflowApprovalPrompt(promptText, true) ||
+      Boolean(detectWorkflowChatCommand(promptText)) ||
+      Boolean(detectAdvisorChatCommand(promptText)))
   ) {
     return null;
   }
@@ -609,8 +615,9 @@ function main() {
         const wfStop = evaluateWorkflowHook(payload, topLevel);
         if (wfStop) output = wfStop;
       } else {
-        // Always evaluate auto-iterate & workflow state transitions BEFORE cold-refill terminate so user actions are never lost
+        // Always evaluate auto-iterate, advisor & workflow state transitions BEFORE cold-refill terminate so user actions are never lost
         const aiPreInv = evaluateAutoIterateGate(payload, topLevel);
+        const advPreInv = evaluateAdvisorHook(payload, topLevel);
         const wfPreInv = evaluateWorkflowHook(payload, topLevel);
         const blockDecision = evaluateColdRefillGuard(payload, topLevel);
         if (blockDecision && blockDecision.terminationBehavior === 'terminate') {
@@ -621,6 +628,7 @@ function main() {
             ...(Array.isArray(blockDecision?.injectSteps) ? blockDecision.injectSteps : []),
             ...(Array.isArray(remindDecision?.injectSteps) ? remindDecision.injectSteps : []),
             ...(Array.isArray(aiPreInv?.injectSteps) ? aiPreInv.injectSteps : []),
+            ...(Array.isArray(advPreInv?.injectSteps) ? advPreInv.injectSteps : []),
             ...(Array.isArray(wfPreInv?.injectSteps) ? wfPreInv.injectSteps : []),
           ];
           if (mergedSteps.length > 0) {

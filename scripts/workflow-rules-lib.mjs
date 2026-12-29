@@ -61,6 +61,45 @@ export const SEVEN_STEP_WORKFLOW_RULES = Object.freeze([
   },
 ]);
 
+export const INDEPENDENT_ADVISOR_RULES = Object.freeze([
+  {
+    step: 1,
+    id: 'challenge_premise',
+    title: '挑前提漏洞',
+    prompt: '先挑我前提里的逻辑漏洞，别默认我对；',
+  },
+  {
+    step: 2,
+    id: 'hold_ground',
+    title: '无新证不改口',
+    prompt: '没新证据，别因为我反驳就改口；',
+  },
+  {
+    step: 3,
+    id: 'direct_correction',
+    title: '错则直指',
+    prompt: '我错了直接指出来，省掉客套；',
+  },
+  {
+    step: 4,
+    id: 'worst_case_risk',
+    title: '反方与最坏风险',
+    prompt: '重大决定必须给反方视角和最坏风险；',
+  },
+  {
+    step: 5,
+    id: 'fact_guess_advice',
+    title: '事实/推测/建议',
+    prompt: '分开说「事实 / 推测 / 建议」，拿不准就直说；',
+  },
+  {
+    step: 6,
+    id: 'independent_stance',
+    title: '不迎合不抬杠',
+    prompt: '不为迎合而认同，也不为抬杠而反驳。',
+  },
+]);
+
 function normalizePathKey(p) {
   if (!p) return '';
   return String(p)
@@ -89,6 +128,7 @@ function createEmptyWorkflowState(conversationId) {
   return {
     conversationId: String(conversationId || 'default'),
     enabled: null, // null = follow guard.defaultWorkflowEnabled; boolean = explicit per-conversation toggle
+    advisorEnabled: null, // null = follow guard.defaultAdvisorEnabled; boolean = explicit per-conversation toggle
     stage: 'plan_gate', // 'plan_gate' (1-3) | 'execute' (4-7)
     planPresented: false,
     deliveryCompleted: false,
@@ -172,6 +212,91 @@ export function setConversationWorkflowState(conversationId, patch = {}) {
 
 export function setDefaultWorkflowEnabled(enabled) {
   return saveGuardConfig({ defaultWorkflowEnabled: Boolean(enabled) });
+}
+
+export function isAdvisorEnabledForState(state, guardConfig) {
+  if (typeof state?.advisorEnabled === 'boolean') return state.advisorEnabled;
+  return Boolean(guardConfig?.defaultAdvisorEnabled);
+}
+
+export function setConversationAdvisorState(conversationId, enabled) {
+  const st = loadWorkflowState(conversationId);
+  st.advisorEnabled = Boolean(enabled);
+  return saveWorkflowState(conversationId, st);
+}
+
+export function setDefaultAdvisorEnabled(enabled) {
+  return saveGuardConfig({ defaultAdvisorEnabled: Boolean(enabled) });
+}
+
+export function getAdvisorSnapshot(conversationId, guardConfig = null) {
+  const guard = guardConfig || readGuardConfig();
+  const cid = String(conversationId || '').trim() || 'default';
+  const st = loadWorkflowState(cid);
+  const enabled = isAdvisorEnabledForState(st, guard);
+  return {
+    conversationId: cid,
+    enabled,
+    explicitToggle: st.advisorEnabled,
+    defaultEnabled: Boolean(guard.defaultAdvisorEnabled),
+    rules: INDEPENDENT_ADVISOR_RULES,
+  };
+}
+
+export function detectAdvisorChatCommand(rawInput) {
+  const s = String(rawInput || '').trim();
+  if (!s || s.length > 160) return null;
+  if (
+    /(?:进入|开启|启用|打开|使用|切到|切换到)(?:本对话)?(?:的)?[「『"']?独立顾问(?:模式)?[」』"']?/i.test(s) ||
+    /^[「『"']?独立顾问模式[」』"']?$/i.test(s)
+  ) {
+    return { action: 'enable' };
+  }
+  if (/(?:关闭|退出|停用|取消|禁用)(?:本对话)?(?:的)?[「『"']?独立顾问(?:模式)?[」』"']?/i.test(s)) {
+    return { action: 'disable' };
+  }
+  return null;
+}
+
+export function evaluateAdvisorHook(payload, topLevel = true) {
+  if (!topLevel || !payload || typeof payload !== 'object') return null;
+  if (String(payload.hookEventName || '') !== 'PreInvocation') return null;
+  const invNum = Number(payload.invocationNum ?? 0);
+  if (invNum !== 0) return null;
+
+  const rawInput = String(payload.lastUserInput || payload.prompt || '').trim();
+  if (rawInput.includes('[agy-dart TTL保活')) return null;
+
+  const convId = String(payload.conversationId || 'default');
+  const guard = readGuardConfig();
+  const state = loadWorkflowState(convId);
+  const cmd = detectAdvisorChatCommand(rawInput);
+  let notice = '';
+  if (cmd) {
+    state.advisorEnabled = cmd.action === 'enable';
+    saveWorkflowState(convId, state);
+    notice =
+      cmd.action === 'enable'
+        ? '• [独立顾问模式已开启] 本对话已激活独立顾问准则，不迎合、不讨好，直指问题与风险。'
+        : '• [独立顾问模式已关闭] 本对话已退出独立顾问模式。';
+  }
+
+  const active = isAdvisorEnabledForState(state, guard);
+  if (!active) {
+    return notice
+      ? { injectSteps: [{ systemMessage: { systemMessage: `[强化命中 · 独立顾问模式]\n${notice}` } }] }
+      : null;
+  }
+
+  const lines = ['[强化命中 · 独立顾问模式（已生效）]'];
+  if (notice) lines.push(notice);
+  lines.push('进入「独立顾问模式」，别安抚讨好我：');
+  for (const r of INDEPENDENT_ADVISOR_RULES) {
+    lines.push(`${r.step}. ${r.prompt}`);
+  }
+  return {
+    injectSteps: [{ systemMessage: { systemMessage: lines.join('\n') } }],
+  };
 }
 
 export function getWorkflowSnapshot(conversationId, guardConfig = null) {

@@ -36,11 +36,14 @@ import {
   updateAgyDartConfig,
 } from '../scripts/cache-guard-lib.mjs';
 import {
+  getAdvisorSnapshot,
   getWorkflowSnapshot,
   isWorkspaceStopFlagActiveForConv,
   loadAutoIterateState,
   setAutoIterateState,
+  setConversationAdvisorState,
   setConversationWorkflowState,
+  setDefaultAdvisorEnabled,
   setDefaultWorkflowEnabled,
 } from '../scripts/workflow-rules-lib.mjs';
 
@@ -530,6 +533,7 @@ async function collectLiveConversationSnapshot(options = {}) {
       guard,
       dart: dartPayload,
       workflow: getWorkflowSnapshot('', guard),
+      advisor: getAdvisorSnapshot('', guard),
       autoIterate: readAutoIterateStatus('', '', null, ''),
       checkedAt: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
     };
@@ -1050,6 +1054,7 @@ async function collectLiveConversationSnapshot(options = {}) {
     guard,
     dart: dartPayload,
     workflow: getWorkflowSnapshot(chosen.conversationId, guard),
+    advisor: getAdvisorSnapshot(chosen.conversationId, guard),
     autoIterate: readAutoIterateStatus(
       chosen.conversationId,
       native.workspacePath || '',
@@ -1062,7 +1067,7 @@ async function collectLiveConversationSnapshot(options = {}) {
 
 const server = new McpServer({
   name: 'model-roles-panel',
-  version: '2.9.1',
+  version: '2.10.0',
 });
 
 server.registerResource(
@@ -1491,6 +1496,72 @@ server.registerTool(
     const actionMessage = enabled ? '新建对话将默认开启七步工程规范' : '新建对话默认关闭（按按钮按需开启）';
     return {
       content: [{ type: 'text', text: JSON.stringify({ ok: true, defaultWorkflowEnabled: enabled }) }],
+      structuredContent: { ...data, actionMessage },
+    };
+  },
+);
+
+server.registerTool(
+  'toggle_advisor_mode',
+  {
+    title: '切换当前对话独立顾问模式',
+    description: 'Enable or disable the 6-rule Independent Advisor mode for a conversation (app-only).',
+    inputSchema: {
+      conversationId: z.string().optional(),
+      prevConversationId: z.string().optional(),
+      enabled: z.boolean(),
+    },
+    _meta: {
+      ui: { visibility: ['app'] },
+    },
+  },
+  async (args = {}, extra = {}) => {
+    const hostMetaId = extractHostMetaConvId(extra);
+    const targetCid = await resolveQuickTargetConvId(args, hostMetaId);
+    const enabled = Boolean(args?.enabled);
+    setConversationAdvisorState(targetCid, enabled);
+    const data = await collectLiveConversationSnapshot({
+      requestedConversationId: targetCid,
+      prevConversationId: args?.prevConversationId || targetCid,
+      hostMetaConvId: hostMetaId,
+    });
+    const advisor = getAdvisorSnapshot(targetCid, data.guard);
+    const actionMessage = enabled
+      ? '本对话已开启「独立顾问模式」（直指漏洞与风险，不迎合讨好）'
+      : '本对话已关闭「独立顾问模式」';
+    return {
+      content: [{ type: 'text', text: JSON.stringify({ ok: true, conversationId: targetCid, enabled }) }],
+      structuredContent: { ...data, advisor, actionMessage },
+    };
+  },
+);
+
+server.registerTool(
+  'toggle_default_advisor',
+  {
+    title: '切换新对话默认独立顾问模式',
+    description: 'Toggle whether new conversations enable Independent Advisor mode by default (app-only).',
+    inputSchema: {
+      conversationId: z.string().optional(),
+      prevConversationId: z.string().optional(),
+      enabled: z.boolean(),
+    },
+    _meta: {
+      ui: { visibility: ['app'] },
+    },
+  },
+  async (args = {}, extra = {}) => {
+    const hostMetaId = extractHostMetaConvId(extra);
+    const enabled = Boolean(args?.enabled);
+    setDefaultAdvisorEnabled(enabled);
+    const data = await collectLiveConversationSnapshot({
+      requestedConversationId: args?.conversationId || '',
+      prevConversationId: args?.prevConversationId || '',
+      hostMetaConvId: hostMetaId,
+    });
+    const actionMessage = enabled ? '新建对话将默认开启「独立顾问模式」' : '新建对话默认关闭（按需开启）';
+    return {
+      content: [{ type: 'text', text: JSON.stringify({ ok: true, defaultAdvisorEnabled: enabled }) }],
       structuredContent: { ...data, actionMessage },
     };
   },
