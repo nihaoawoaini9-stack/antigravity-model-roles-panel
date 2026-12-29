@@ -234,7 +234,9 @@ function readAutoIterateStatus(conversationId = '', workspacePath = '', childSub
     }
   }
 
-  const rawSubs = cid ? readSubagentModelDetails(cid, 32) : [];
+  const rawSubs = cid
+    ? readSubagentModelDetails(cid, 32, { workspacePath: ws, trackedWorkers: aiState.workers || {} })
+    : [];
   const fullSubagents = rawSubs.map((d) => ({
     id: d.id,
     agentName: d.agentName,
@@ -306,11 +308,16 @@ function readAutoIterateStatus(conversationId = '', workspacePath = '', childSub
 
   const enabled = aiState.enabled !== false && !hasStopFile;
   const stopRequested = Boolean(aiState.stopRequested || hasStopFile || !enabled);
+  const hbMs = aiState.workflowHeartbeatAt ? Date.parse(aiState.workflowHeartbeatAt) || 0 : 0;
+  const workflowHeartbeatFresh = Boolean(aiState.workflowActive && hbMs > 0 && Date.now() - hbMs < 20 * 60 * 1000);
+  const isActivelyRunning = Boolean(
+    enabled && !stopRequested && (aiState.runningIntent || workflowHeartbeatFresh || runningIterAgents.length > 0),
+  );
 
   return {
     conversationId: cid || 'default',
     enabled,
-    runningIntent: Boolean(aiState.runningIntent && enabled && !stopRequested),
+    runningIntent: isActivelyRunning,
     stopRequested,
     rounds: Number(aiState.rounds) || 2,
     workspacePath: ws,
@@ -1067,7 +1074,7 @@ async function collectLiveConversationSnapshot(options = {}) {
 
 const server = new McpServer({
   name: 'model-roles-panel',
-  version: '2.10.0',
+  version: '2.11.0',
 });
 
 server.registerResource(

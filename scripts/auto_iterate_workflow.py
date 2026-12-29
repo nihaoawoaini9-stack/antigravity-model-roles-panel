@@ -285,16 +285,43 @@ async def run_autonomous_loop(scope):
 
     update_session_state(
         conv_id_str,
-        {"enabled": True, "runningIntent": True, "stopRequested": False, "rounds": rounds, "lastWorkspacePath": str(ws_root)},
+        {
+            "enabled": True,
+            "runningIntent": True,
+            "workflowActive": True,
+            "workflowHeartbeatAt": datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
+            "activeRound": 0,
+            "activeSlot": "master_init",
+            "stopRequested": False,
+            "rounds": rounds,
+            "lastWorkspacePath": str(ws_root),
+        },
     )
+
+    def _worker_tag(slot_key: str, round_num: int, role_label: str) -> str:
+        safe_role = role_label.replace("-->", "").strip()[:48]
+        return f"<!-- auto-iterate-parent:{conv_id_str} slot:{slot_key} round:{round_num} role:{safe_role} -->\n"
+
+    def _touch_stage(slot_key: str, round_num: int) -> None:
+        update_session_state(
+            conv_id_str,
+            {
+                "workflowActive": True,
+                "activeRound": round_num,
+                "activeSlot": slot_key,
+                "workflowHeartbeatAt": datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
+            },
+        )
 
     stopped_early = False
     stopped_by_user = False
     try:
         phase("主模型 · 现状盘点与首轮定调")
+        _touch_stage("master_init", 0)
         master_init = await agent(
             prompt=(
-                "你是「强化命中 · 自主迭代引擎」的主模型（统筹决策者）。现在处于第 0 步：只读盘点当前工作区项目，严禁修改任何文件。\n"
+                _worker_tag("master_init", 0, "主模型 · 首轮定调")
+                + "你是「强化命中 · 自主迭代引擎」的主模型（统筹决策者）。现在处于第 0 步：只读盘点当前工作区项目，严禁修改任何文件。\n"
                 f"目标项目根目录：{ws_root}\n"
                 f"用户迭代总目标：{goal}\n"
                 "请快速探测项目结构、技术栈、构建/测试验证命令（读大文件请传行号范围，勿读取 node_modules/锁文件），并制定第 1 轮四位子智能体的具体主攻方向：\n"
@@ -337,9 +364,11 @@ async def run_autonomous_loop(scope):
             log(f"========== 开始第 {r}/{rounds} 轮迭代 (子1→子2→子3→子4→主) ==========")
 
             phase(f"第 {r} 轮 · 子智能体 1：暴力强化现有能力并验证")
+            _touch_stage("sub1", r)
             sub1 = await agent(
                 prompt=(
-                    f"你是第 {r}/{rounds} 轮的【子智能体 1：暴力强化现有能力并验证】。\n"
+                    _worker_tag("sub1", r, f"R{r} 子1·暴力强化")
+                    + f"你是第 {r}/{rounds} 轮的【子智能体 1：暴力强化现有能力并验证】。\n"
                     f"项目总目标：{goal}\n"
                     f"技术栈：{tech_stack}\n"
                     f"系统基线：{baseline_summary}\n"
@@ -366,9 +395,11 @@ async def run_autonomous_loop(scope):
                 break
 
             phase(f"第 {r} 轮 · 子智能体 2：增加创新机制并验证")
+            _touch_stage("sub2", r)
             sub2 = await agent(
                 prompt=(
-                    f"你是第 {r}/{rounds} 轮的【子智能体 2：增加创新机制并验证】。\n"
+                    _worker_tag("sub2", r, f"R{r} 子2·创新机制")
+                    + f"你是第 {r}/{rounds} 轮的【子智能体 2：增加创新机制并验证】。\n"
                     f"项目总目标：{goal}\n"
                     f"主模型给你的本轮创新指令：{current_focus['innovator']}\n"
                     f"上一步（子1 暴力强化）交接结果：\n{compact_json(sub1, 2200)}\n"
@@ -394,9 +425,11 @@ async def run_autonomous_loop(scope):
                 break
 
             phase(f"第 {r} 轮 · 子智能体 3：系统学全面分析（只读）")
+            _touch_stage("sub3", r)
             sub3 = await agent(
                 prompt=(
-                    f"你是第 {r}/{rounds} 轮的【子智能体 3：重点从系统学全面分析当前项目的诸多系统问题】。\n"
+                    _worker_tag("sub3", r, f"R{r} 子3·系统学分析")
+                    + f"你是第 {r}/{rounds} 轮的【子智能体 3：重点从系统学全面分析当前项目的诸多系统问题】。\n"
                     "⚠️ 严格只读：严禁修改、写入或删除任何项目源码/配置文件！只做代码读取、静态分析与诊断测试。\n"
                     f"项目总目标：{goal}\n"
                     f"主模型给你的重点审计方向：{current_focus['systems_analyst']}\n"
@@ -424,9 +457,11 @@ async def run_autonomous_loop(scope):
                 break
 
             phase(f"第 {r} 轮 · 子智能体 4：全局拆解暴力删改重构并验证")
+            _touch_stage("sub4", r)
             sub4 = await agent(
                 prompt=(
-                    f"你是第 {r}/{rounds} 轮的【子智能体 4：全局拆解进行暴力删改重构】。\n"
+                    _worker_tag("sub4", r, f"R{r} 子4·拆解重构")
+                    + f"你是第 {r}/{rounds} 轮的【子智能体 4：全局拆解进行暴力删改重构】。\n"
                     f"项目总目标：{goal}\n"
                     f"主模型给你的重构要求：{current_focus['refactorer']}\n"
                     f"子3（系统学全面分析）给出的诊断报告与重构蓝图：\n{compact_json(sub3, 3400)}\n"
@@ -452,10 +487,12 @@ async def run_autonomous_loop(scope):
                 break
 
             phase(f"第 {r} 轮 · 主模型总结现状与灵活决策")
+            _touch_stage("master_decision", r)
             is_last = r == rounds
             master_dec = await agent(
                 prompt=(
-                    f"你是【主模型（总结现状与灵活决策）】，刚刚完成第 {r}/{rounds} 轮（子1→子2→子3→子4）自主迭代。\n"
+                    _worker_tag("master_decision", r, f"R{r} 主模型·总结决策")
+                    + f"你是【主模型（总结现状与灵活决策）】，刚刚完成第 {r}/{rounds} 轮（子1→子2→子3→子4）自主迭代。\n"
                     f"项目总目标：{goal}\n"
                     f"子1（暴力强化）结果：\n{compact_json(sub1, 1400)}\n"
                     f"子2（创新机制）结果：\n{compact_json(sub2, 1400)}\n"
@@ -518,7 +555,10 @@ async def run_autonomous_loop(scope):
                 log(f"主模型在第 {r} 轮主动收敛停止: {master_dec['decision_reason']}")
                 break
     finally:
-        update_session_state(conv_id_str, {"runningIntent": False, "lastWorkspacePath": str(ws_root)})
+        update_session_state(
+            conv_id_str,
+            {"runningIntent": False, "workflowActive": False, "activeSlot": "", "lastWorkspacePath": str(ws_root)},
+        )
 
     return {
         "goal": goal,

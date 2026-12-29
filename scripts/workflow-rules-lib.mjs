@@ -500,9 +500,12 @@ export function loadAutoIterateState(conversationId) {
     conversationId: cid,
     enabled: true,
     runningIntent: false,
+    workflowActive: false,
+    workflowHeartbeatAt: '',
     stopRequested: false,
     rounds: 2,
     lastWorkspacePath: '',
+    workers: {},
     updatedAt: '',
   };
   try {
@@ -510,10 +513,95 @@ export function loadAutoIterateState(conversationId) {
     if (!fs.existsSync(p)) return fallback;
     const raw = JSON.parse(fs.readFileSync(p, 'utf8'));
     if (!raw || typeof raw !== 'object') return fallback;
-    return { ...fallback, ...raw, conversationId: cid };
+    return {
+      ...fallback,
+      ...raw,
+      workers: raw.workers && typeof raw.workers === 'object' ? raw.workers : {},
+      conversationId: cid,
+    };
   } catch {
     return fallback;
   }
+}
+
+export function recordAutoIterateWorkerActivity(parentConvId, workerInfo = {}) {
+  const pid = String(parentConvId || '').trim();
+  const wid = String(workerInfo?.id || '').trim();
+  if (!pid || !wid) return null;
+  const cur = loadAutoIterateState(pid);
+  const nowIso = new Date().toISOString();
+  const prev = cur.workers?.[wid] && typeof cur.workers[wid] === 'object' ? cur.workers[wid] : {};
+  const nextWorkers = {
+    ...(cur.workers || {}),
+    [wid]: {
+      id: wid,
+      slotKey: String(workerInfo.slotKey || prev.slotKey || ''),
+      round: Number.isFinite(Number(workerInfo.round)) ? Number(workerInfo.round) : Number(prev.round || 0),
+      role: String(workerInfo.role || prev.role || ''),
+      model: String(workerInfo.model || prev.model || ''),
+      stepCount: Math.max(Number(prev.stepCount || 0), Number(workerInfo.stepCount || 0)),
+      isRunning: Boolean(workerInfo.isRunning),
+      updatedAt: nowIso,
+    },
+  };
+  const entries = Object.entries(nextWorkers).sort(
+    (a, b) => (Date.parse(b[1]?.updatedAt || '') || 0) - (Date.parse(a[1]?.updatedAt || '') || 0),
+  );
+  const boundedWorkers = Object.fromEntries(entries.slice(0, 24));
+  const next = {
+    ...cur,
+    workers: boundedWorkers,
+    ...(workerInfo.isRunning ? { workflowActive: true, workflowHeartbeatAt: nowIso } : {}),
+    updatedAt: nowIso,
+  };
+  const outPath = getAutoIterateStatePath(pid);
+  writeJsonAtomic(outPath, next);
+  return next;
+}
+
+export function hasPendingBackgroundTaskAtTail(transcriptPath, maxBytes = 49152) {
+  if (!transcriptPath || !fs.existsSync(transcriptPath)) return false;
+  try {
+    const st = fs.statSync(transcriptPath);
+    const readSize = Math.min(st.size, maxBytes);
+    const start = Math.max(0, st.size - readSize);
+    const fd = fs.openSync(transcriptPath, 'r');
+    const buf = Buffer.alloc(readSize);
+    fs.readSync(fd, buf, 0, readSize, start);
+    fs.closeSync(fd);
+    const lines = buf.toString('utf8').split(/\r?\n/).filter(Boolean);
+    const finishedIds = new Set();
+    let inspected = 0;
+    for (let i = lines.length - 1; i >= 0 && inspected < 18; i--) {
+      let obj;
+      try {
+        obj = JSON.parse(lines[i]);
+      } catch {
+        continue;
+      }
+      inspected++;
+      if (obj?.type === 'USER_INPUT') break;
+      const content = String(obj?.content || '');
+      if (!content) continue;
+      // Collect tasks that have already finished or been cancelled
+      const doneRe = /Task id ["']?([^"'\s]+)["']?\s+(?:finished|was canceled)/gi;
+      let dm;
+      while ((dm = doneRe.exec(content)) !== null) {
+        finishedIds.add(dm[1]);
+      }
+      // Check if an unfinished background task was launched in this turn
+      const startM = content.match(/Tool is running as a background task with task id:\s*([^\s\r\n]+)/i);
+      if (startM && startM[1] && !finishedIds.has(startM[1])) {
+        return true;
+      }
+      if (/Workflow\s+.*running in the background/i.test(content) && finishedIds.size === 0) {
+        return true;
+      }
+    }
+  } catch {
+    return false;
+  }
+  return false;
 }
 
 export function setAutoIterateState(conversationId, patch = {}, workspacePath = '') {
@@ -529,6 +617,7 @@ export function setAutoIterateState(conversationId, patch = {}, workspacePath = 
   };
   if (patch.enabled === false) {
     next.runningIntent = false;
+    next.workflowActive = false;
     next.stopRequested = true;
   } else if (patch.enabled === true && patch.stopRequested === undefined) {
     next.stopRequested = false;
@@ -607,13 +696,42 @@ export function evaluateAutoIterateGate(payload, topLevel = true) {
           '[强化命中 · 自主迭代已关闭] 用户已在「强化命中」侧边栏关闭/停止本对话的自主迭代！严禁继续派生子1–子4或启动 auto_iterate_workflow.py，请直接汇总当前进度停止迭代。',
       };
     }
+    if (isIterWorkflow && topLevel) {
+      setAutoIterateState(
+        convId,
+        {
+          enabled: true,
+          runningIntent: true,
+          workflowActive: true,
+          workflowHeartbeatAt: new Date().toISOString(),
+          stopRequested: false,
+        },
+        wsCheck,
+      );
+    }
     return null;
   }
 
   if (ev === 'Stop') {
     if (!topLevel || String(payload.terminationReason || '') !== 'NO_TOOL_CALL') return null;
     const aiState = loadAutoIterateState(convId);
-    if (!aiState.runningIntent) return null;
+    if (!aiState.runningIntent && !aiState.workflowActive) return null;
+    // Never prematurely clear runningIntent when background run_workflow / background task is actively running!
+    if (hasPendingBackgroundTaskAtTail(payload.transcriptPath)) {
+      return null;
+    }
+    const hbMs = aiState.workflowHeartbeatAt ? Date.parse(aiState.workflowHeartbeatAt) || 0 : 0;
+    const hasFreshWorkflowHeartbeat = Boolean(aiState.workflowActive && hbMs > 0 && Date.now() - hbMs < 20 * 60 * 1000);
+    if (hasFreshWorkflowHeartbeat) {
+      return null;
+    }
+    const hasActiveTrackedWorker = Object.values(aiState.workers || {}).some((w) => {
+      const wMs = w?.updatedAt ? Date.parse(w.updatedAt) || 0 : 0;
+      return Boolean(w?.isRunning && wMs > 0 && Date.now() - wMs < 10 * 60 * 1000);
+    });
+    if (hasActiveTrackedWorker) {
+      return null;
+    }
     const native = readConversationNativeSummary(convId);
     const hasRunningIter = Array.isArray(native?.childSubagents?.byAgent)
       ? native.childSubagents.byAgent.some(
@@ -621,7 +739,7 @@ export function evaluateAutoIterateGate(payload, topLevel = true) {
         )
       : false;
     if (!hasRunningIter && Number(native?.childSubagents?.runningCount || 0) === 0) {
-      setAutoIterateState(convId, { runningIntent: false }, primaryWs || aiState.lastWorkspacePath);
+      setAutoIterateState(convId, { runningIntent: false, workflowActive: false }, primaryWs || aiState.lastWorkspacePath);
     }
     return null;
   }
@@ -1118,6 +1236,10 @@ export function evaluateWorkflowHook(payload, topLevel = true) {
     }
 
     if (Array.isArray(state.turn.codeEdits) && state.turn.codeEdits.length > 0) {
+      // Never falsely interrupt an intermediate pause waiting for an active background task to finish!
+      if (hasPendingBackgroundTaskAtTail(payload.transcriptPath)) {
+        return null;
+      }
       const receipt = checkDeliveryReceipt(lastReply);
       if (!receipt.ok) {
         state.turn.stopBlockedCount = (state.turn.stopBlockedCount || 0) + 1;

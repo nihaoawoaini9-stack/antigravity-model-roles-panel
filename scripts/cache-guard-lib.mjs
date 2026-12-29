@@ -1179,10 +1179,33 @@ function isTopLevelConversationCached(convId) {
         const buf = Buffer.alloc(2048);
         const n = fs.readSync(fd, buf, 0, buf.length, 0);
         if (n > 0) {
-          const firstLine = buf.toString('utf8', 0, n).split(/\r?\n/)[0];
+          const headChunk = buf.toString('utf8', 0, n);
+          const firstLine = headChunk.split(/\r?\n/)[0];
           if (firstLine) {
-            const obj = JSON.parse(firstLine);
-            const ok = obj.source === 'USER_EXPLICIT' && obj.type === 'USER_INPUT';
+            let isExplicitUser = false;
+            let contentForWorkerCheck = firstLine;
+            try {
+              const obj = JSON.parse(firstLine);
+              isExplicitUser = obj.source === 'USER_EXPLICIT' && obj.type === 'USER_INPUT';
+              contentForWorkerCheck = String(obj.content || '');
+            } catch {
+              // Step 0 JSON line may exceed 4KB (e.g. long worker prompt); inspect header fields directly
+              isExplicitUser =
+                /"source"\s*:\s*"USER_EXPLICIT"/.test(firstLine.slice(0, 400)) &&
+                /"type"\s*:\s*"USER_INPUT"/.test(firstLine.slice(0, 400));
+            }
+            let ok = isExplicitUser && !parseAutoIterateWorkerPrompt(contentForWorkerCheck);
+            if (ok) {
+              const dbRow = getDbConversationRoleRow(convId);
+              if (
+                dbRow &&
+                (Boolean(dbRow.parent_conversation_id) ||
+                  Boolean(dbRow.agent_name) ||
+                  (Number(dbRow.nesting_depth) || 0) > 0)
+              ) {
+                ok = false;
+              }
+            }
             if (_topLevelConvCache.size >= 512) {
               const firstKey = _topLevelConvCache.keys().next().value;
               if (firstKey) _topLevelConvCache.delete(firstKey);
@@ -1275,6 +1298,87 @@ export function findNewestNativeTopLevelConversation() {
     }
   }
   return null;
+}
+
+export function parseAutoIterateWorkerPrompt(rawContent) {
+  const txt = String(rawContent || '');
+  if (!txt) return null;
+  const tag = txt.match(
+    /<!--\s*auto-iterate-parent:([A-Za-z0-9._-]{4,128})\s+slot:([a-z0-9_]+)\s+round:(\d+)(?:\s+role:([^>]{1,60}))?\s*-->/i,
+  );
+  if (tag) {
+    const slotKey = String(tag[2] || '').toLowerCase();
+    const round = Number(tag[3]) || 0;
+    const role = String(tag[4] || '').trim();
+    return {
+      parentConvId: tag[1].trim(),
+      slotKey,
+      round,
+      role,
+    };
+  }
+  // Works on both decoded text and raw JSONL line slices (where \n is escaped as \\n)
+  const clean = txt
+    .replace(/\\n/g, '\n')
+    .replace(/<USER_REQUEST>|<\/USER_REQUEST>/gi, ' ')
+    .slice(0, 800);
+  if (/你是「强化命中\s*[·.]\s*自主迭代引擎」的主模型/.test(clean)) {
+    return { parentConvId: '', slotKey: 'master_init', round: 0, role: '主模型 · 首轮定调' };
+  }
+  const subM = clean.match(/你是第\s*(\d+)\/\d+\s*轮的【子智能体\s*([1-4])[：:]([^】]{1,30})】/);
+  if (subM) {
+    const r = Number(subM[1]) || 1;
+    const n = subM[2];
+    const title = subM[3].trim().slice(0, 14);
+    return { parentConvId: '', slotKey: `sub${n}`, round: r, role: `R${r} 子${n}·${title}` };
+  }
+  const decM = clean.match(/你是【主模型（总结现状与灵活决策）】[^\n]{0,40}第\s*(\d+)\/\d+\s*轮/);
+  if (decM) {
+    const r = Number(decM[1]) || 1;
+    return { parentConvId: '', slotKey: 'master_decision', round: r, role: `R${r} 主模型·总结决策` };
+  }
+  return null;
+}
+
+const SLOT_TO_AGENT_NAME = {
+  sub1: 'iter-fortifier',
+  sub2: 'iter-innovator',
+  sub3: 'iter-systems-analyst',
+  sub4: 'iter-refactorer',
+  master_init: 'auto-iterate-master',
+  master_decision: 'auto-iterate-master',
+};
+
+function getDbConversationRoleRow(convId) {
+  if (!convId) return null;
+  const sumDbPath = path.join(os.homedir(), '.gemini', 'antigravity', 'conversation_summaries.db');
+  if (!fs.existsSync(sumDbPath)) return null;
+  let db = null;
+  try {
+    const DatabaseSync = getDatabaseSync();
+    db = new DatabaseSync(sumDbPath, { readOnly: true, timeout: 25 });
+    return (
+      db
+        .prepare(
+          'SELECT parent_conversation_id, agent_name, nesting_depth, title FROM conversation_summaries WHERE conversation_id = ? LIMIT 1',
+        )
+        .get(convId) || null
+    );
+  } catch {
+    return null;
+  } finally {
+    if (db) {
+      try {
+        db.close();
+      } catch {}
+    }
+  }
+}
+
+export function isKnownSubagentInDb(convId) {
+  const row = getDbConversationRoleRow(convId);
+  if (!row) return false;
+  return Boolean(row.parent_conversation_id) || Boolean(row.agent_name) || (Number(row.nesting_depth) || 0) > 0;
 }
 
 export function isTopLevelConversation(convId) {
@@ -1637,6 +1741,177 @@ export function readConversationNativeSummary(conversationId = '') {
 
 const _descendantCache = new Map();
 const _subagentModelFallbackCache = new Map();
+const _workerStep0Cache = new Map();
+let _selfWorkersDbCache = { at: 0, rows: [] };
+
+function readCachedWorkerStep0Meta(ctp) {
+  if (!ctp) return null;
+  try {
+    if (!fs.existsSync(ctp)) return null;
+    const st = fs.statSync(ctp);
+    const hit = _workerStep0Cache.get(ctp);
+    if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
+      return hit.info;
+    }
+    let info = null;
+    const fd = fs.openSync(ctp, 'r');
+    try {
+      const buf = Buffer.alloc(Math.min(st.size, 4096));
+      const n = fs.readSync(fd, buf, 0, buf.length, 0);
+      const firstLine = buf.toString('utf8', 0, n).split(/\r?\n/)[0];
+      if (firstLine) {
+        let content = firstLine;
+        let createdMs = 0;
+        const tsM = firstLine.match(/"created_at"\s*:\s*"([^"]+)"/);
+        if (tsM) createdMs = Date.parse(tsM[1]) || 0;
+        try {
+          const obj = JSON.parse(firstLine);
+          content = String(obj?.content || '');
+          if (obj?.created_at) createdMs = Date.parse(obj.created_at) || createdMs;
+        } catch {
+          // Step 0 line > 4KB: parseAutoIterateWorkerPrompt handles raw head safely
+        }
+        const workerMeta = parseAutoIterateWorkerPrompt(content);
+        if (workerMeta) {
+          info = { ...workerMeta, createdMs, headText: content.replace(/\\\\/g, '\\').slice(0, 1200) };
+        }
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+    if (_workerStep0Cache.size >= 128) {
+      const oldest = _workerStep0Cache.keys().next().value;
+      if (oldest) _workerStep0Cache.delete(oldest);
+    }
+    _workerStep0Cache.set(ctp, { mtimeMs: st.mtimeMs, size: st.size, info });
+    return info;
+  } catch {
+    return null;
+  }
+}
+
+function listRecentSelfWorkflowRows() {
+  const now = Date.now();
+  if (now - _selfWorkersDbCache.at < 2000) {
+    return _selfWorkersDbCache.rows;
+  }
+  const sumDbPath = path.join(os.homedir(), '.gemini', 'antigravity', 'conversation_summaries.db');
+  if (!fs.existsSync(sumDbPath)) return [];
+  let db = null;
+  let rows = [];
+  try {
+    const DatabaseSync = getDatabaseSync();
+    db = new DatabaseSync(sumDbPath, { readOnly: true, timeout: 25 });
+    rows = db
+      .prepare(
+        "SELECT conversation_id, title, agent_name, step_count, status, last_modified_time FROM conversation_summaries WHERE (parent_conversation_id IS NULL OR parent_conversation_id = '') AND LOWER(COALESCE(agent_name, '')) = 'self' ORDER BY rowid DESC LIMIT 25",
+      )
+      .all();
+  } catch {
+    rows = [];
+  } finally {
+    if (db) {
+      try {
+        db.close();
+      } catch {}
+    }
+  }
+  _selfWorkersDbCache = { at: now, rows: rows || [] };
+  return _selfWorkersDbCache.rows;
+}
+
+export function discoverAutoIterateWorkflowWorkers(conversationId = '', workspacePath = '', trackedWorkers = {}) {
+  if (!conversationId) return [];
+  const brainDir = path.join(os.homedir(), '.gemini', 'antigravity', 'brain');
+  const normWs = String(workspacePath || '')
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/\/+$/, '')
+    .toLowerCase();
+  const wsBase = normWs ? path.basename(normWs) : '';
+  const merged = new Map();
+
+  // 1. Explicitly tracked workers from auto-iterate-sessions/<parentConvId>.json
+  if (trackedWorkers && typeof trackedWorkers === 'object') {
+    for (const [wid, rec] of Object.entries(trackedWorkers)) {
+      if (!wid || !rec || typeof rec !== 'object') continue;
+      const slotKey = String(rec.slotKey || '');
+      merged.set(wid, {
+        id: wid,
+        agentName: SLOT_TO_AGENT_NAME[slotKey] || 'self',
+        title: String(rec.role || ''),
+        stepCount: Math.max(0, Number(rec.stepCount) || 0),
+        isRunning: Boolean(rec.isRunning),
+        lastModifiedMs: rec.updatedAt ? Date.parse(rec.updatedAt) || 0 : 0,
+        fallbackModel: String(rec.model || ''),
+      });
+    }
+  }
+
+  // 2. Live DB rows for run_workflow agent_name='self' workers (catches both tagged and pre-tag running workers)
+  const selfRows = listRecentSelfWorkflowRows();
+  const parsedSelfRows = [];
+  const matchedInitWindows = [];
+  for (const r of selfRows) {
+    const wid = String(r.conversation_id || '');
+    if (!wid || wid === conversationId) continue;
+    const ctp = path.join(brainDir, wid, '.system_generated', 'logs', 'transcript.jsonl');
+    const step0 = readCachedWorkerStep0Meta(ctp);
+    const dbRunning = String(r.status || '') === 'CASCADE_RUN_STATUS_RUNNING';
+    const dbSteps = Math.max(0, Number(r.step_count) || 0);
+    const dbModMs = parseAnySqlTimeMs(r.last_modified_time);
+    parsedSelfRows.push({ r, wid, step0, dbRunning, dbSteps, dbModMs });
+
+    if (step0 && !step0.parentConvId && step0.slotKey === 'master_init' && normWs) {
+      const headNorm = String(step0.headText || '').replace(/\\/g, '/').toLowerCase();
+      if (headNorm.includes(normWs) || (wsBase && wsBase.length >= 4 && headNorm.includes(wsBase))) {
+        const startMs = step0.createdMs || dbModMs;
+        if (startMs > 0) matchedInitWindows.push({ startMs, endMs: startMs + 3 * 3600 * 1000 });
+      }
+    }
+  }
+
+  for (const item of parsedSelfRows) {
+    const { r, wid, step0, dbRunning, dbSteps, dbModMs } = item;
+    if (merged.has(wid)) {
+      const prev = merged.get(wid);
+      prev.stepCount = Math.max(prev.stepCount, dbSteps);
+      prev.isRunning = dbRunning;
+      prev.lastModifiedMs = Math.max(prev.lastModifiedMs, dbModMs);
+      if (step0?.role && !prev.title) prev.title = step0.role;
+      continue;
+    }
+
+    if (!step0) continue;
+    let belongs = false;
+    if (step0.parentConvId) {
+      belongs = step0.parentConvId === conversationId;
+    } else if (normWs) {
+      const headNorm = String(step0.headText || '').replace(/\\/g, '/').toLowerCase();
+      if (headNorm.includes(normWs) || (wsBase && wsBase.length >= 4 && headNorm.includes(wsBase))) {
+        belongs = true;
+      } else if (matchedInitWindows.length > 0) {
+        const wMs = step0.createdMs || dbModMs;
+        if (wMs > 0 && matchedInitWindows.some((win) => wMs >= win.startMs - 5000 && wMs <= win.endMs)) {
+          belongs = true;
+        }
+      }
+    }
+    if (!belongs) continue;
+
+    merged.set(wid, {
+      id: wid,
+      agentName: SLOT_TO_AGENT_NAME[step0.slotKey] || 'self',
+      title: step0.role || String(r.title || '').trim(),
+      stepCount: dbSteps,
+      isRunning: dbRunning,
+      lastModifiedMs: dbModMs,
+      fallbackModel: '',
+    });
+  }
+
+  return [...merged.values()];
+}
 
 export function getConversationDescendantEntries(conversationId = '') {
   if (!conversationId) return [];
@@ -1745,14 +2020,33 @@ function readCachedFallbackModelFromTranscript(ctp) {
   }
 }
 
-export function readSubagentModelDetails(conversationId = '', limit = 32) {
+export function readSubagentModelDetails(conversationId = '', limit = 32, options = {}) {
   if (!conversationId) return [];
   const brainDir = path.join(os.homedir(), '.gemini', 'antigravity', 'brain');
   const descendants = getConversationDescendantEntries(conversationId);
-  if (descendants.length === 0) return [];
+  const workflowWorkers = discoverAutoIterateWorkflowWorkers(
+    conversationId,
+    options?.workspacePath || '',
+    options?.trackedWorkers || {},
+  );
+  const combinedMap = new Map();
+  for (const e of descendants) {
+    combinedMap.set(e.id, e);
+  }
+  for (const w of workflowWorkers) {
+    if (!combinedMap.has(w.id)) {
+      combinedMap.set(w.id, w);
+    } else {
+      const prev = combinedMap.get(w.id);
+      if (!prev.title && w.title) prev.title = w.title;
+      if (w.isRunning) prev.isRunning = true;
+    }
+  }
+  const combined = [...combinedMap.values()];
+  if (combined.length === 0) return [];
 
   const details = [];
-  for (const entry of descendants) {
+  for (const entry of combined) {
     const cid = entry.id;
     const ctp = path.join(brainDir, cid, '.system_generated', 'logs', 'transcript.jsonl');
     const tok = scanSingleSubagentTokens(ctp);
@@ -1760,14 +2054,15 @@ export function readSubagentModelDetails(conversationId = '', limit = 32) {
     byModel.sort((a, b) => Number(b.totalAllTokens || 0) - Number(a.totalAllTokens || 0));
     let primaryModel = byModel[0]?.model || '';
     if (!primaryModel) {
-      primaryModel = readCachedFallbackModelFromTranscript(ctp);
+      primaryModel = readCachedFallbackModelFromTranscript(ctp) || entry.fallbackModel || '';
     }
+    const effectiveSteps = Math.max(Number(entry.stepCount) || 0, Number(tok?.steps) || 0);
     details.push({
       id: cid.slice(0, 8),
       fullId: cid,
       agentName: entry.agentName || 'subagent',
       roleTitle: entry.title || '',
-      stepCount: entry.stepCount || tok?.steps || 0,
+      stepCount: effectiveSteps,
       isRunning: Boolean(entry.isRunning),
       model: primaryModel,
       models: byModel.map((m) => m.model).filter(Boolean),

@@ -5,7 +5,7 @@
     <strong>100% 本地、单对话真实 Token 与子代理模型遥测 · 缓存命中护盾 · 七步工程规范（1–7）· 独立顾问模式（6 条）· 可随时启停的四子智能体自主迭代闭环</strong>
   </p>
   <p>
-    <img src="https://img.shields.io/badge/version-2.10.0-10B981?style=flat-square" alt="Version 2.10.0" />
+    <img src="https://img.shields.io/badge/version-2.11.0-10B981?style=flat-square" alt="Version 2.11.0" />
     <img src="https://img.shields.io/badge/Antigravity-MCP%20App%20%2B%20Hooks%20%2B%20Subagents-0EA5E9?style=flat-square" alt="Antigravity Plugin" />
     <img src="https://img.shields.io/badge/license-MIT-8B5CF6?style=flat-square" alt="MIT License" />
     <img src="https://img.shields.io/badge/privacy-100%25%20Local-34D399?style=flat-square" alt="100% Local" />
@@ -81,7 +81,7 @@ flowchart LR
 - **随时关闭与硬停止**：
   - 侧边栏「自主迭代」卡片右上角提供按对话 **「已开启 / 已关闭」主开关**，运行中显示红色 **「停止迭代」** 按钮，也支持在对话中直接输入 `关闭自主迭代` / `停止迭代`。
   - 关闭或停止后同时写入 `auto-iterate-sessions/<convId>.json` 与工作区 `.auto-iterate/STOP`：`auto_iterate_workflow.py` 在每步边界立即安全中止，`PreToolUse` Hook 硬拦截继续派生 `iter-*` 子代理或再次启动迭代脚本（即便七步规范关闭也同样生效）。
-- **4 槽位真实模型一目了然**：卡片内固定列出 `子1`–`子4` 的当前状态、步数及真实所用模型（未执行时显示 `继承 · <当前主模型>`，执行后自动显示从该子代理 `transcript.jsonl` 实测提取的模型名）。
+- **4 槽位真实模型一目了然**：原生贯通 `invoke_subagent` 与 `run_workflow` 派生子代理的父子追踪，卡片内固定列出 `子1`–`子4` 的当前状态、轮次/步数及从 `transcript.jsonl` 实测提取的真实所用模型（运行中持续保持红色「停止迭代」按钮在线，不会因主对话挂起等待后台工作流而提前消失）。
 
 ---
 

@@ -1,7 +1,7 @@
 {
   "name": "model-roles-panel",
   "displayName": "强化命中",
-  "version": "2.10.0",
+  "version": "2.11.0",
   "description": "100% 真实单对话实时遥测与全链路工程护航：纯数字 Token 账单、精简 1-2 模型展示、冷缓存不打断提醒与无损压缩、按对话开关「七步工程规范」与「独立顾问模式（6条）」，并内置可随时启停的四子智能体自主迭代闭环。",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

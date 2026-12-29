@@ -9,6 +9,8 @@ import {
   getCompactRemindStatePath,
   getStateDir,
   inspectTranscriptCacheTail,
+  isKnownSubagentInDb,
+  parseAutoIterateWorkerPrompt,
   readAgyDartConfig,
   readGuardConfig,
   recordBlockedEvent,
@@ -26,6 +28,7 @@ import {
   isAutoIterateLaunchPrompt,
   isAutoIterateStopPrompt,
   isWorkflowApprovalPrompt,
+  recordAutoIterateWorkerActivity,
 } from './workflow-rules-lib.mjs';
 
 function readStdinSync() {
@@ -477,24 +480,47 @@ function evaluateInlineCompactReminder(payload, topLevel) {
   };
 }
 
-function isTopLevelTranscript(transcriptPath) {
+function inspectTranscriptOrigin(transcriptPath, convId = '') {
   const tp = resolveCompactTranscriptPath(transcriptPath);
-  if (!tp || !fs.existsSync(tp)) return true;
-  try {
-    const fd = fs.openSync(tp, 'r');
+  if (tp && fs.existsSync(tp)) {
     try {
-      const buf = Buffer.alloc(4096);
-      const n = fs.readSync(fd, buf, 0, buf.length, 0);
-      const firstLine = buf.toString('utf8', 0, n).split(/\r?\n/)[0];
-      if (!firstLine) return true;
-      const obj = JSON.parse(firstLine);
-      return obj.source === 'USER_EXPLICIT' && obj.type === 'USER_INPUT';
-    } finally {
-      fs.closeSync(fd);
+      const fd = fs.openSync(tp, 'r');
+      try {
+        const buf = Buffer.alloc(4096);
+        const n = fs.readSync(fd, buf, 0, buf.length, 0);
+        const firstLine = buf.toString('utf8', 0, n).split(/\r?\n/)[0];
+        if (firstLine) {
+          let content = firstLine;
+          let isExplicitUser = false;
+          try {
+            const obj = JSON.parse(firstLine);
+            content = String(obj?.content || '');
+            isExplicitUser = obj.source === 'USER_EXPLICIT' && obj.type === 'USER_INPUT';
+          } catch {
+            // Step 0 line exceeds 4KB (typical for sub2/sub4 handoff prompts); inspect raw header directly
+            isExplicitUser =
+              /"source"\s*:\s*"USER_EXPLICIT"/.test(firstLine.slice(0, 400)) &&
+              /"type"\s*:\s*"USER_INPUT"/.test(firstLine.slice(0, 400));
+          }
+          const workerMeta = parseAutoIterateWorkerPrompt(content);
+          if (workerMeta) {
+            return { topLevel: false, workerMeta };
+          }
+          if (!isExplicitUser) {
+            return { topLevel: false, workerMeta: null };
+          }
+        }
+      } finally {
+        fs.closeSync(fd);
+      }
+    } catch {
+      // fall through
     }
-  } catch {
-    return true;
   }
+  if (convId && isKnownSubagentInDb(convId)) {
+    return { topLevel: false, workerMeta: null };
+  }
+  return { topLevel: true, workerMeta: null };
 }
 
 function main() {
@@ -558,7 +584,19 @@ function main() {
       }
 
       const compactPath = resolveCompactTranscriptPath(payload.transcriptPath || '');
-      const topLevel = isTopLevelTranscript(compactPath);
+      const origin = inspectTranscriptOrigin(compactPath, convId);
+      const topLevel = origin.topLevel;
+      if (!topLevel && origin.workerMeta?.parentConvId && convId) {
+        recordAutoIterateWorkerActivity(origin.workerMeta.parentConvId, {
+          id: convId,
+          slotKey: origin.workerMeta.slotKey,
+          round: origin.workerMeta.round,
+          role: origin.workerMeta.role,
+          model: payload.modelName || '',
+          stepCount: Number(payload.initialNumSteps || 0),
+          isRunning: eventName !== 'Stop',
+        });
+      }
       const promptBody = String(payload.prompt || payload.userPrompt || payload.lastUserInput || '');
       const isFirstInvocationPrompt =
         eventName === 'UserPromptSubmit' ||
